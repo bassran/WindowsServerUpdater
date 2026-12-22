@@ -11,7 +11,7 @@ This repository contains two independent update scripts and supporting tools:
 | Script | Purpose |
 |--------|---------|
 | **`Update-HyperVHost.ps1`** | Updates a **Hyper-V host**: shuts down running VMs gracefully, installs Windows updates via the WUA COM API, performs multiple reboots as needed, and restarts the VMs afterwards. State is persisted across reboots via a state file and a boot scheduled task. |
-| **`WindowsUpdateFull.ps1`** | **General-purpose** 3-step update (NuGet/WinGet repair → Windows updates via PSWindowsUpdate → cleanup) with email reporting. Does **not** handle Hyper-V VMs. |
+| **`WindowsUpdateFull.ps1`** | **General-purpose** 3-step update (NuGet setup → Windows updates via PSWindowsUpdate → cleanup) with email reporting. Does **not** handle Hyper-V VMs. |
 | **`Setup-MailPassword.ps1`** | One-time setup: encrypts the SMTP password (AES-256) and restricts file permissions to SYSTEM/Administrators. |
 | **`Test-MailVersand.ps1`** | SMTP diagnostic tool: tests DNS, TCP connectivity, and sends a test email. |
 | **`WindowsUpdateFull_Starter.cmd`** | Launcher for `WindowsUpdateFull.ps1` with automatic UAC elevation. |
@@ -88,7 +88,7 @@ If you need to abort the update process manually:
 
 Three-stage execution separated by system restarts:
 
-- **Step 1**: Installs/repairs NuGet and WinGet package managers, then creates a scheduled task for automatic continuation after reboot
+- **Step 1**: Installs the NuGet package provider (required for PSWindowsUpdate), then creates a scheduled task for automatic continuation after reboot
 - **Step 2**: Restarts network adapters, checks for Windows updates, and installs them via the `PSWindowsUpdate` module
 - **Step 3**: Final network adapter restart, cleanup, removal of scheduled task, and email log delivery
 

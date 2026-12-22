@@ -11,7 +11,7 @@ Dieses Repository enthält zwei unabhängige Update-Skripte und unterstützende 
 | Skript | Zweck |
 |--------|-------|
 | **`Update-HyperVHost.ps1`** | Aktualisiert einen **Hyper-V-Host**: Fahrt laufende VMs kontrolliert herunter, installiert Windows-Updates über die WUA-COM-API, führt bei Bedarf mehrere Neustarts durch und startet die VMs anschließend wieder. Der Zustand wird über Neustarts hinweg per Zustandsdatei und Boot-Scheduled-Task persisted. |
-| **`WindowsUpdateFull.ps1`** | **Allgemeines** 3-Schritt-Update (NuGet/WinGet-Reparatur → Windows-Updates via PSWindowsUpdate → Cleanup) mit E-Mail-Bericht. Behandelt **keine** Hyper-V-VMs. |
+| **`WindowsUpdateFull.ps1`** | **Allgemeines** 3-Schritt-Update (NuGet-Einrichtung → Windows-Updates via PSWindowsUpdate → Cleanup) mit E-Mail-Bericht. Behandelt **keine** Hyper-V-VMs. |
 | **`Setup-MailPassword.ps1`** | Einmalige Einrichtung: Verschlüsselt das SMTP-Passwort (AES-256) und beschränkt die Dateiberechtigungen auf SYSTEM/Administratoren. |
 | **`Test-MailVersand.ps1`** | SMTP-Diagnosewerkzeug: Testet DNS, TCP-Konnektivität und sendet eine Test-E-Mail. |
 | **`WindowsUpdateFull_Starter.cmd`** | Starter für `WindowsUpdateFull.ps1` mit automatischer UAC-Erhöhung. |
@@ -88,7 +88,7 @@ Wenn du den Update-Prozess manuell abbrechen musst:
 
 Dreistufige Ausführung mit Systemneustarts dazwischen:
 
-- **Schritt 1**: Installiert/repariert die Paketmanager NuGet und WinGet, erstellt dann einen Scheduled Task zur automatischen Fortsetzung nach dem Neustart
+- **Schritt 1**: Installiert den NuGet-Paketprovider (Voraussetzung für PSWindowsUpdate), erstellt dann einen Scheduled Task zur automatischen Fortsetzung nach dem Neustart
 - **Schritt 2**: Startet Netzwerkadapter neu, prüft Windows-Updates und installiert sie über das `PSWindowsUpdate`-Modul
 - **Schritt 3**: Finaler Netzwerkadapter-Neustart, Cleanup, Entfernen des Scheduled Tasks und E-Mail-Versand des Logs
 
