@@ -1,5 +1,7 @@
 # WindowsServerUpdater
 
+> **Language / Sprache:** [English](README.md) | [Deutsch](README.de.md)
+
 PowerShell toolset to manage Windows Server updates, reliable and trackable.
 
 ## Overview
@@ -134,15 +136,6 @@ WindowsServerUpdater/
 ├── Setup-MailPassword.ps1          # SMTP credential setup (AES-256 encrypted)
 ├── Test-MailVersand.ps1            # SMTP diagnostic tool
 ├── LICENSE
-└── README.md
+├── README.md                       # English documentation
+└── README.de.md                    # Deutsche Dokumentation
 ```
-
----
-
-## ToDo
-
-- [ ] Consolidate scripts and improve usability
-- [ ] Optimize usage instructions
-- [ ] Change all filenames, comments and logs from German to English
-- [ ] Provide tips how to set up scheduled tasks in Windows
-- [ ] Add auto-update options via git and adjust mail path in main script
