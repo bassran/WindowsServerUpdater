@@ -41,6 +41,12 @@
       - Get-SavedVmNames robust gegen PS5.1-ConvertFrom-Json-Skalierung
         (JSON-Array mit einem Element wird zum String).
       - Restart-Computer hinter ShouldProcess (WhatIf im Resume-Pfad).
+      - Resume-Task gibt alle relevanten Parameter an das Skript weiter
+        (StateDirectory, MaxRestartRounds, VmShutdownTimeoutSeconds,
+        UpdateFilterString, ResumeTaskName, LogDirectory), damit der
+        Resume-Lauf die Zustandsdatei findet und mit denselben Einstellungen laeuft.
+      - Invoke-VmRestore behandelt Start-Fehler pro VM (try/catch) und bricht
+        nicht beim ersten Fehler ab; Fehler werden gesammelt protokolliert.
 #>
 
 [CmdletBinding(SupportsShouldProcess)]
@@ -219,33 +225,62 @@ function Invoke-VmShutdown {
 function Invoke-VmRestore {
     [CmdletBinding(SupportsShouldProcess)]
     param([string[]]$VmNames)
+
+    $failures = @()
     foreach ($name in $VmNames) {
-        $vm = Get-VM -Name $name -ErrorAction SilentlyContinue
-        if (-not $vm) {
-            Write-Log -Level Verbose "VM $name existiert nicht mehr - uebersprungen."
-            continue
-        }
-        if ($vm.State -ne 'Off') {
-            Write-Log -Level Verbose "VM $name ist nicht aus (State: $($vm.State)) - uebersprungen."
-            continue
-        }
-        if ($PSCmdlet.ShouldProcess($name, 'VM starten')) {
-            Start-VM -Name $name -ErrorAction Stop
-            Write-Log "VM $name wurde gestartet."
-        } else {
-            Write-Log "WhatIf: VM $name NICHT gestartet."
+        try {
+            $vm = Get-VM -Name $name -ErrorAction SilentlyContinue
+            if (-not $vm) {
+                Write-Log -Level Verbose "VM $name existiert nicht mehr - uebersprungen."
+                continue
+            }
+            if ($vm.State -ne 'Off') {
+                Write-Log -Level Verbose "VM $name ist nicht aus (State: $($vm.State)) - uebersprungen."
+                continue
+            }
+            if ($PSCmdlet.ShouldProcess($name, 'VM starten')) {
+                Start-VM -Name $name -ErrorAction Stop
+                Write-Log "VM $name wurde gestartet."
+            } else {
+                Write-Log "WhatIf: VM $name NICHT gestartet."
+            }
+        } catch {
+            # Pro VM weitermachen: ein fehlgeschlagener Start darf die
+            # uebrigen VMs und das Cleanup nicht blockieren.
+            Write-Log -Level Warning "Starten von VM $name fehlgeschlagen ($_) - naechste VM."
+            $failures += $name
         }
     }
+    if ($failures.Count -gt 0) {
+        Write-Log -Level Warning ("VMs nicht gestartet: {0}" -f ($failures -join ', '))
+    }
+}
+
+function Get-ResumeTaskArguments {
+    param([string]$ScriptPath, [hashtable]$Parameters)
+    $parts = @(
+        '-NoProfile'
+        '-ExecutionPolicy Bypass'
+        '-WindowStyle Hidden'
+        ('-File "{0}"' -f $ScriptPath)
+    )
+    foreach ($key in $Parameters.Keys) {
+        # Werte in Anfuehrungszeichen, da z. B. Filter und Pfade Leerzeichen enthalten.
+        $parts += ('-{0} "{1}"' -f $key, [string]$Parameters[$key])
+    }
+    return ($parts -join ' ')
 }
 
 function Add-ResumeTask {
     [CmdletBinding(SupportsShouldProcess)]
-    param([string]$TaskName, [string]$ScriptPath)
+    param([string]$TaskName, [string]$ScriptPath, [hashtable]$Parameters)
     if ([string]::IsNullOrWhiteSpace($ScriptPath)) {
         throw 'Add-ResumeTask: Skriptpfad ist leer - Resume-Task koennte das Skript nie wieder aufrufen.'
     }
-    $action    = New-ScheduledTaskAction -Execute 'powershell.exe' `
-                  -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
+    # Ohne Parameter-Weitergabe wuerde der Resume-Lauf Standardwerte nutzen
+    # und z. B. eine abweichende StateDirectory nicht finden.
+    $arguments = Get-ResumeTaskArguments -ScriptPath $ScriptPath -Parameters $Parameters
+    $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
     $trigger   = New-ScheduledTaskTrigger -AtStartup
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     if ($PSCmdlet.ShouldProcess($TaskName, 'Scheduled Task anlegen (laeuft beim Systemstart)')) {
@@ -390,7 +425,15 @@ function Invoke-Initial {
         $state.Phase    = 'RebootPending'
         $state.LastNote = 'Updates installiert, Neustart ausstehend'
         Write-UpdateState $state
-        Add-ResumeTask -TaskName $ResumeTaskName -ScriptPath $scriptFilePath
+        $resumeParameters = @{
+            StateDirectory           = $StateDirectory
+            MaxRestartRounds         = $MaxRestartRounds
+            VmShutdownTimeoutSeconds = $VmShutdownTimeoutSeconds
+            UpdateFilterString       = $UpdateFilterString
+            ResumeTaskName           = $ResumeTaskName
+            LogDirectory             = $LogDirectory
+        }
+        Add-ResumeTask -TaskName $ResumeTaskName -ScriptPath $scriptFilePath -Parameters $resumeParameters
         Invoke-HostRestart
         exit 0
     }
