@@ -14,7 +14,7 @@ if %errorLevel% == 0 (
 
 :run
 echo Starte WindowsUpdateFull.ps1 ...
-powershell.exe -ExecutionPolicy Bypass -NonInteractive -File "%~dp0WindowsUpdateFull.ps1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -NonInteractive -File "%~dp0WindowsUpdateFull.ps1"
 if %errorLevel% neq 0 (
     echo.
     echo [FEHLER] Script wurde mit Fehlercode %errorLevel% beendet.

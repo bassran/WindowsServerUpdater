@@ -8,6 +8,8 @@
 # .REVISION: 02/24/2026
 # ======================================================================================================
 
+$ErrorActionPreference = 'Stop'
+
 $scriptPath = $MyInvocation.MyCommand.Path
 $scriptDir  = Split-Path $scriptPath -Parent
 $taskName   = "WindowsUpdate-Script"
@@ -92,7 +94,7 @@ function Send-LogByMail {
             Attachments = $LogFilePath
         }
 
-        Send-MailMessage @mailParams
+        Send-MailMessage @mailParams -ErrorAction Stop
         Write-Log "Email sent successfully to: $smtpTo"
     }
     catch {
@@ -171,7 +173,15 @@ function Test-WinGet {
 # Main logic
 # ==============================================================================
 if (Test-Path $stepFile) {
-    $step = (Get-Content $stepFile -Raw).Trim()
+    try {
+        $stepContent = Get-Content $stepFile -Raw -ErrorAction Stop
+        $step = if ([string]::IsNullOrWhiteSpace($stepContent)) { "1" } else { $stepContent.Trim() }
+    }
+    catch {
+        Write-Log "Step file lesen fehlgeschlagen: $_" -Level "ERROR"
+        Send-LogByMail -LogFilePath $logFile -Subject (Get-ErrorSubject)
+        exit 1
+    }
 }
 else {
     $step = "1"
@@ -236,16 +246,23 @@ switch ($step) {
             exit 1
         }
 
-        Set-Content -Path $stepFile -Value "2" -Encoding UTF8
-        Write-Log "Step marker set to 2."
+        try {
+            Set-Content -Path $stepFile -Value "2" -Encoding UTF8 -ErrorAction Stop
+            Write-Log "Step marker set to 2."
 
-        Write-Log "Creating scheduled task '$taskName'..."
-        $action    = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ("-ExecutionPolicy Bypass -NonInteractive -File `"" + $scriptPath + "`"")
-        $trigger   = New-ScheduledTaskTrigger -AtStartup
-        $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -RunLevel Highest -LogonType ServiceAccount
-        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-        Write-Log "Scheduled task created successfully."
+            Write-Log "Creating scheduled task '$taskName'..."
+            $action    = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ("-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"" + $scriptPath + "`"")
+            $trigger   = New-ScheduledTaskTrigger -AtStartup
+            $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -RunLevel Highest -LogonType ServiceAccount
+            $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+            Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+            Write-Log "Scheduled task created successfully."
+        }
+        catch {
+            Write-Log ("Error creating step marker or scheduled task: " + $_) -Level "ERROR"
+            Send-LogByMail -LogFilePath $logFile -Subject (Get-ErrorSubject)
+            exit 1
+        }
 
         Write-Log "Restarting in 10 seconds..."
         Start-Sleep -Seconds 2
@@ -270,14 +287,14 @@ switch ($step) {
             Write-Log "Checking PSWindowsUpdate module..."
             if (-not (Get-Module -ListAvailable -Name PSWindowsUpdate)) {
                 Write-Log "PSWindowsUpdate not found - installing..."
-                Install-Module -Name PSWindowsUpdate -Force -Scope AllUsers | Out-Null
+                Install-Module -Name PSWindowsUpdate -Force -Scope AllUsers -ErrorAction Stop | Out-Null
                 Write-Log "PSWindowsUpdate installed."
             }
             else {
                 Write-Log "PSWindowsUpdate already present."
             }
 
-            Import-Module PSWindowsUpdate -Force
+            Import-Module PSWindowsUpdate -Force -ErrorAction Stop
             Write-Log "PSWindowsUpdate module loaded."
 
             $ConfirmPreference = 'None'
@@ -301,8 +318,15 @@ switch ($step) {
             exit 1
         }
 
-        Set-Content -Path $stepFile -Value "3" -Encoding UTF8
-        Write-Log "Step marker set to 3."
+        try {
+            Set-Content -Path $stepFile -Value "3" -Encoding UTF8 -ErrorAction Stop
+            Write-Log "Step marker set to 3."
+        }
+        catch {
+            Write-Log ("Error setting step marker: " + $_) -Level "ERROR"
+            Send-LogByMail -LogFilePath $logFile -Subject (Get-ErrorSubject)
+            exit 1
+        }
         Write-Log "Restarting in 10 seconds..."
         shutdown.exe /r /t 10 /c "Installing Windows updates" /d p:4:1
     }
