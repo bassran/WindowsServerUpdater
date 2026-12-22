@@ -8,6 +8,8 @@
 # .REVISION: 02/24/2026
 # ======================================================================================================
 
+$ErrorActionPreference = 'Stop'
+
 $scriptPath = $MyInvocation.MyCommand.Path
 $scriptDir  = Split-Path $scriptPath -Parent
 $taskName   = "WindowsUpdate-Script"
@@ -92,7 +94,7 @@ function Send-LogByMail {
             Attachments = $LogFilePath
         }
 
-        Send-MailMessage @mailParams
+        Send-MailMessage @mailParams -ErrorAction Stop
         Write-Log "Email sent successfully to: $smtpTo"
     }
     catch {
@@ -107,71 +109,18 @@ function Get-ErrorSubject {
 }
 
 # ==============================================================================
-# WinGet installation as fallback (directly via GitHub MSIX)
-# Used when Repair-WinGetPackageManager fails or hangs.
-# ==============================================================================
-function Install-WinGetFallback {
-    Write-Log "Starting WinGet fallback installation via GitHub..."
-
-    try {
-        $apiUrl   = "https://api.github.com/repos/microsoft/winget-cli/releases/latest"
-        $headers  = @{ "User-Agent" = "WindowsUpdateScript" }
-        $release  = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 30
-
-        $msixAsset = $release.assets | Where-Object { $_.name -like "*.msixbundle" } | Select-Object -First 1
-        $licAsset  = $release.assets | Where-Object { $_.name -like "*.License1.xml" } | Select-Object -First 1
-
-        if (-not $msixAsset) {
-            Write-Log "No MSIX bundle found in GitHub release." "ERROR"
-            return $false
-        }
-
-        $tmpMsix = Join-Path $env:TEMP "winget.msixbundle"
-        $tmpLic  = Join-Path $env:TEMP "winget_license.xml"
-
-        Write-Log ("Downloading WinGet: " + $msixAsset.browser_download_url)
-        Invoke-WebRequest -Uri $msixAsset.browser_download_url -OutFile $tmpMsix -TimeoutSec 120
-
-        if ($licAsset) {
-            Write-Log ("Downloading license: " + $licAsset.browser_download_url)
-            Invoke-WebRequest -Uri $licAsset.browser_download_url -OutFile $tmpLic -TimeoutSec 30
-            Add-AppxProvisionedPackage -Online -PackagePath $tmpMsix -LicensePath $tmpLic | Out-Null
-        }
-        else {
-            Add-AppxPackage -Path $tmpMsix | Out-Null
-        }
-
-        Write-Log "WinGet fallback installation completed."
-        return $true
-    }
-    catch {
-        Write-Log ("WinGet fallback failed: " + $_) "ERROR"
-        return $false
-    }
-    finally {
-        Remove-Item $tmpMsix -Force -ErrorAction SilentlyContinue
-        Remove-Item $tmpLic  -Force -ErrorAction SilentlyContinue
-    }
-}
-
-# ==============================================================================
-# Check if winget is available
-# ==============================================================================
-function Test-WinGet {
-    try {
-        $null = & winget --version 2>&1
-        return ($LASTEXITCODE -eq 0)
-    }
-    catch {
-        return $false
-    }
-}
-
-# ==============================================================================
 # Main logic
 # ==============================================================================
 if (Test-Path $stepFile) {
-    $step = (Get-Content $stepFile -Raw).Trim()
+    try {
+        $stepContent = Get-Content $stepFile -Raw -ErrorAction Stop
+        $step = if ([string]::IsNullOrWhiteSpace($stepContent)) { "1" } else { $stepContent.Trim() }
+    }
+    catch {
+        Write-Log "Step file lesen fehlgeschlagen: $_" -Level "ERROR"
+        Send-LogByMail -LogFilePath $logFile -Subject (Get-ErrorSubject)
+        exit 1
+    }
 }
 else {
     $step = "1"
@@ -183,52 +132,14 @@ Write-Log "Script started. Current step: $step"
 switch ($step) {
 
     "1" {
-        Write-Log "STEP 1: Setting up NuGet and WinGet..."
+        Write-Log "STEP 1: Setting up NuGet package provider..."
 
         try {
             $progressPreference = 'SilentlyContinue'
 
             Write-Log "Installing NuGet PackageProvider..."
             Install-PackageProvider -Name NuGet -Force -ErrorAction Stop | Out-Null
-
-            Write-Log "Installing Microsoft.WinGet.Client module..."
-            Install-Module -Name Microsoft.WinGet.Client -Force -Repository PSGallery -ErrorAction Stop | Out-Null
-
-            # --- Repair-WinGetPackageManager with timeout (90 sec) ---
-            Write-Log "Running Repair-WinGetPackageManager (timeout: 90s)..."
-            $repairJob = Start-Job -ScriptBlock {
-                Import-Module Microsoft.WinGet.Client -Force
-                Repair-WinGetPackageManager -AllUsers
-            }
-
-            $completed = Wait-Job -Job $repairJob -Timeout 90
-
-            if ($completed) {
-                $jobOutput = Receive-Job -Job $repairJob 2>&1
-                if ($repairJob.State -eq 'Failed') {
-                    Write-Log ("Repair-WinGetPackageManager job failed: " + ($jobOutput -join ' ')) "WARN"
-                }
-                else {
-                    Write-Log "Repair-WinGetPackageManager completed."
-                }
-            }
-            else {
-                Stop-Job  -Job $repairJob
-                Write-Log "Repair-WinGetPackageManager exceeded timeout - aborting." "WARN"
-            }
-            Remove-Job -Job $repairJob -Force
-
-            # --- Check if WinGet is now available, otherwise fallback ---
-            if (Test-WinGet) {
-                Write-Log "WinGet is available. Step 1 successful."
-            }
-            else {
-                Write-Log "WinGet not available after repair - starting fallback installation..." "WARN"
-                $fallbackOk = Install-WinGetFallback
-                if (-not $fallbackOk) {
-                    throw "WinGet could not be installed via repair or fallback."
-                }
-            }
+            Write-Log "NuGet PackageProvider installed. Step 1 successful."
         }
         catch {
             Write-Log ("Error in step 1: " + $_) "ERROR"
@@ -236,16 +147,23 @@ switch ($step) {
             exit 1
         }
 
-        Set-Content -Path $stepFile -Value "2" -Encoding UTF8
-        Write-Log "Step marker set to 2."
+        try {
+            Set-Content -Path $stepFile -Value "2" -Encoding UTF8 -ErrorAction Stop
+            Write-Log "Step marker set to 2."
 
-        Write-Log "Creating scheduled task '$taskName'..."
-        $action    = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ("-ExecutionPolicy Bypass -NonInteractive -File `"" + $scriptPath + "`"")
-        $trigger   = New-ScheduledTaskTrigger -AtStartup
-        $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -RunLevel Highest -LogonType ServiceAccount
-        $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-        Write-Log "Scheduled task created successfully."
+            Write-Log "Creating scheduled task '$taskName'..."
+            $action    = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ("-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"" + $scriptPath + "`"")
+            $trigger   = New-ScheduledTaskTrigger -AtStartup
+            $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -RunLevel Highest -LogonType ServiceAccount
+            $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+            Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+            Write-Log "Scheduled task created successfully."
+        }
+        catch {
+            Write-Log ("Error creating step marker or scheduled task: " + $_) -Level "ERROR"
+            Send-LogByMail -LogFilePath $logFile -Subject (Get-ErrorSubject)
+            exit 1
+        }
 
         Write-Log "Restarting in 10 seconds..."
         Start-Sleep -Seconds 2
@@ -270,14 +188,14 @@ switch ($step) {
             Write-Log "Checking PSWindowsUpdate module..."
             if (-not (Get-Module -ListAvailable -Name PSWindowsUpdate)) {
                 Write-Log "PSWindowsUpdate not found - installing..."
-                Install-Module -Name PSWindowsUpdate -Force -Scope AllUsers | Out-Null
+                Install-Module -Name PSWindowsUpdate -Force -Scope AllUsers -ErrorAction Stop | Out-Null
                 Write-Log "PSWindowsUpdate installed."
             }
             else {
                 Write-Log "PSWindowsUpdate already present."
             }
 
-            Import-Module PSWindowsUpdate -Force
+            Import-Module PSWindowsUpdate -Force -ErrorAction Stop
             Write-Log "PSWindowsUpdate module loaded."
 
             $ConfirmPreference = 'None'
@@ -301,8 +219,15 @@ switch ($step) {
             exit 1
         }
 
-        Set-Content -Path $stepFile -Value "3" -Encoding UTF8
-        Write-Log "Step marker set to 3."
+        try {
+            Set-Content -Path $stepFile -Value "3" -Encoding UTF8 -ErrorAction Stop
+            Write-Log "Step marker set to 3."
+        }
+        catch {
+            Write-Log ("Error setting step marker: " + $_) -Level "ERROR"
+            Send-LogByMail -LogFilePath $logFile -Subject (Get-ErrorSubject)
+            exit 1
+        }
         Write-Log "Restarting in 10 seconds..."
         shutdown.exe /r /t 10 /c "Installing Windows updates" /d p:4:1
     }

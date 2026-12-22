@@ -3,6 +3,8 @@
 # Isolierter Test des SMTP-Mailversands mit ausfuehrlicher Diagnose
 # ==============================================================================
 
+$ErrorActionPreference = 'Stop'
+
 # --- Konfiguration (identisch zu WindowsUpdateFull.ps1 anpassen) ---
 $smtpServer = "smtp.example.com"
 $smtpPort   = 587
@@ -31,10 +33,16 @@ Log ""
 Log "[ SCHRITT 1 ] Pruefe Schlussel- und Passwortdateien..." Yellow
 
 if (Test-Path $aesKeyFile) {
-    $keySize = (Get-Item $aesKeyFile).Length
-    Log ("  OK  AES-Key gefunden: " + $aesKeyFile + " (" + $keySize + " Bytes)") Green
-    if ($keySize -ne 32) {
-        Log "  WARNUNG: AES-Key sollte 32 Bytes haben (256-bit) - Datei ggf. beschaedigt!" Red
+    try {
+        $keySize = (Get-Item $aesKeyFile -ErrorAction Stop).Length
+        Log ("  OK  AES-Key gefunden: " + $aesKeyFile + " (" + $keySize + " Bytes)") Green
+        if ($keySize -ne 32) {
+            Log "  WARNUNG: AES-Key sollte 32 Bytes haben (256-bit) - Datei ggf. beschaedigt!" Red
+        }
+    }
+    catch {
+        Log ("  FEHLER: AES-Key nicht lesbar: " + $_) Red
+        exit 1
     }
 } else {
     Log ("  FEHLER: AES-Key nicht gefunden: " + $aesKeyFile) Red
@@ -136,7 +144,7 @@ try {
         Body        = "Dies ist eine Testmail vom SMTP-Diagnose-Tool auf " + $env:COMPUTERNAME + "."
     }
 
-    Send-MailMessage @mailParams
+    Send-MailMessage @mailParams -ErrorAction Stop
     Log "  OK  Testmail erfolgreich gesendet!" Green
 }
 catch {
