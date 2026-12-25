@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shell:
+          - pwsh
+          - powershell
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install Pester
+        shell: bash
+        run: |
+          curl -fL --retry 2 -o "$RUNNER_TEMP/Pester.5.6.1.nupkg" 'https://www.powershellgallery.com/api/v2/package/Pester/5.6.1'
+          "${{ matrix.shell }}" -NoProfile -Command - <<'POWERSHELL'
+          $ErrorActionPreference = 'Stop'
+          $moduleRoot = Join-Path $env:RUNNER_TEMP 'PSModules'
+          $moduleDir = Join-Path $moduleRoot 'Pester/5.6.1'
+          $package = Join-Path $env:RUNNER_TEMP 'Pester.5.6.1.nupkg'
+          Expand-Archive -Path $package -DestinationPath $moduleDir -Force
+          Add-Content -Path $env:GITHUB_ENV -Value ("PSModulePath={0};{1}" -f $moduleRoot, $env:PSModulePath)
+          POWERSHELL
+      - name: Run Pester
+        shell: bash
+        run: |
+          "${{ matrix.shell }}" -NoProfile -Command - <<'POWERSHELL'
+          $ErrorActionPreference = 'Stop'
+          Import-Module Pester -RequiredVersion 5.6.1 -ErrorAction Stop
+          $result = Invoke-Pester -Path './Pester' -Output Detailed -PassThru
+          if ($result.FailedCount -gt 0) {
+              exit 1
+          }
+          POWERSHELL
+
+  analyze:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Install PSScriptAnalyzer
+        shell: bash
+        run: |
+          curl -fL --retry 2 -o "$RUNNER_TEMP/PSScriptAnalyzer.1.22.0.nupkg" 'https://www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/1.22.0'
+          pwsh -NoProfile -Command - <<'POWERSHELL'
+          $ErrorActionPreference = 'Stop'
+          $moduleRoot = Join-Path $env:RUNNER_TEMP 'PSModules'
+          $moduleDir = Join-Path $moduleRoot 'PSScriptAnalyzer/1.22.0'
+          $package = Join-Path $env:RUNNER_TEMP 'PSScriptAnalyzer.1.22.0.nupkg'
+          Expand-Archive -Path $package -DestinationPath $moduleDir -Force
+          Add-Content -Path $env:GITHUB_ENV -Value ("PSModulePath={0};{1}" -f $moduleRoot, $env:PSModulePath)
+          POWERSHELL
+      - name: Run PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module PSScriptAnalyzer -RequiredVersion 1.22.0 -ErrorAction Stop
+          $findings = @()
+          Get-ChildItem -Path . -Recurse -File -Include '*.ps1', '*.psm1' | ForEach-Object {
+              $findings += @(Invoke-ScriptAnalyzer -Path $_.FullName -Severity Error -ErrorAction Stop)
+          }
+          if ($findings.Count -gt 0) {
+              $findings | Format-Table -AutoSize
+              exit 1
+          }
