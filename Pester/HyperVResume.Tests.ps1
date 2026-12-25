@@ -1,0 +1,172 @@
+Describe 'Hyper-V resume flow' {
+    BeforeAll {
+        $script:Root = Join-Path $PSScriptRoot '..'
+        $path = Join-Path $script:Root 'Update-HyperVHost.ps1'
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+        if (@($errors).Count -gt 0) {
+            throw "Parser errors in Update-HyperVHost.ps1: $errors"
+        }
+        $definitions = @{}
+        foreach ($functionAst in $ast.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
+        }, $true)) {
+            $definitions[$functionAst.Name] = $functionAst
+        }
+
+        $prefix = @'
+param(
+    [string]$Phase,
+    [string[]]$UpdateIds = @(),
+    [bool]$RebootPending = $false,
+    [bool]$UpdateRebootRequired = $false,
+    [int]$Round = 0,
+    [switch]$FailShutdown
+)
+$script:CallLog = [System.Collections.Generic.List[string]]::new()
+$script:State = [pscustomobject]@{
+    Phase = $Phase
+    Round = $Round
+    MaxRounds = 3
+    AllowForceVmShutdown = $false
+    VMs = @('VM1', 'VM2')
+    UpdateIds = $UpdateIds
+    LastNote = ''
+    SendEmail = $false
+}
+$AllowForceVmShutdown = $false
+$ResumeTaskName = 'Task'
+$UpdateFilterString = 'IsInstalled=0'
+$UpdateTimeoutSeconds = 7200
+$StartupDelaySeconds = 0
+$VmShutdownTimeoutSeconds = 600
+$SendEmail = $false
+$SmtpServer = ''
+$SmtpPort = 587
+$SmtpFrom = ''
+$SmtpTo = ''
+$SmtpUser = ''
+$script:LogFile = 'C:\Scripts\Logs\test.log'
+function Write-Log {
+    param([string]$Message, [string]$Level = 'Info')
+}
+function Get-SavedVmNames {
+    param($State)
+    return @($State.VMs)
+}
+function Get-EffectiveEmailConfig {
+    param($State)
+    return @{ SendEmail = $false }
+}
+function Write-UpdateState {
+    param($State)
+    $script:CallLog.Add("State=$($State.Phase)")
+}
+function Test-RebootPending {
+    return $RebootPending
+}
+function Invoke-WindowsUpdate {
+    param(
+        [string]$Filter,
+        [int]$TimeoutSeconds,
+        [switch]$DownloadOnly,
+        [string[]]$RequiredUpdateIds = @()
+    )
+    $script:CallLog.Add("Install=$($RequiredUpdateIds -join ';')")
+    return [pscustomobject]@{
+        ExitCode = 0
+        Outcome = 'Succeeded'
+        Message = ''
+        RebootRequired = $UpdateRebootRequired
+    }
+}
+function Invoke-VmShutdown {
+    param([int]$TimeoutSeconds, [switch]$AllowForceVmShutdown, [hashtable]$EmailConfig)
+    $script:CallLog.Add('VmShutdown')
+    if ($FailShutdown) { throw 'Mock shutdown failure' }
+}
+function Invoke-HostRestart {
+    $script:CallLog.Add('Restart')
+}
+function Invoke-HyperVCleanup {
+    param(
+        [string[]]$VmNames = @(),
+        [string]$TaskName,
+        [hashtable]$EmailConfig,
+        [string]$Subject,
+        [switch]$RestoreVms
+    )
+    $script:CallLog.Add("CleanupRestore=$($VmNames -join ';')")
+}
+function Invoke-HyperVUpdateFailure {
+    param($UpdateResult, [string[]]$VmNames, $State, [hashtable]$EmailConfig, [string]$TaskName, [int]$Round = 0)
+    $script:CallLog.Add("Failure=$($UpdateResult.ExitCode)")
+    return [int]$UpdateResult.ExitCode
+}
+function Send-LogByMail {
+    param([string]$LogFilePath, [string]$Subject, [string]$SmtpServer, [int]$SmtpPort, [string]$SmtpFrom, [string]$SmtpTo, [string]$SmtpUser)
+    $script:CallLog.Add('Email')
+}
+'@
+        $suffix = @'
+
+$exitCode = Invoke-Resume
+return [pscustomobject]@{
+    ExitCode = $exitCode
+    Calls = @($script:CallLog)
+    StatePhase = [string]$script:State.Phase
+    UpdateIds = @($script:State.UpdateIds)
+}
+'@
+        $script:ResumeInvoker = [scriptblock]::Create(
+            $prefix + [Environment]::NewLine +
+            $definitions['Invoke-Resume'].Extent.Text + [Environment]::NewLine +
+            $suffix
+        )
+    }
+
+    It 'uses saved update IDs when recovering an interrupted installation' {
+        $updateId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
+        $result = & $script:ResumeInvoker -Phase 'Install' -UpdateIds @($updateId)
+        $result.ExitCode | Should -Be 0
+        $result.Calls | Should -Contain "Install=$updateId"
+        $result.Calls | Should -Contain 'CleanupRestore=VM1;VM2'
+    }
+
+    It 'searches without ID restrictions after a completed reboot cycle' {
+        $result = & $script:ResumeInvoker -Phase 'RebootPending'
+        $result.ExitCode | Should -Be 0
+        $result.Calls | Should -Contain 'Install='
+        $result.Calls | Should -Contain 'CleanupRestore=VM1;VM2'
+    }
+
+    It 'clears downloaded IDs before another required restart' {
+        $updateId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
+        $result = & $script:ResumeInvoker -Phase 'Install' -UpdateIds @($updateId) -RebootPending $true
+        $result.ExitCode | Should -Be 0
+        $result.StatePhase | Should -Be 'RebootPending'
+        $result.UpdateIds.Count | Should -Be 0
+        $result.Calls | Should -Contain 'VmShutdown'
+        $result.Calls | Should -Contain 'Restart'
+        ($result.Calls -match '^Install=').Count | Should -Be 0
+    }
+
+    It 'marks shutdown uncertainty for recovery instead of cleaning up' {
+        $result = & $script:ResumeInvoker -Phase 'RebootPending' -RebootPending $true -FailShutdown
+        $result.ExitCode | Should -Be 1
+        $result.StatePhase | Should -Be 'VmShutdown'
+        $result.Calls | Should -Contain 'State=VmShutdown'
+        $result.Calls | Should -Not -Contain 'Restart'
+        ($result.Calls -match '^Cleanup').Count | Should -Be 0
+    }
+
+    It 'restores VMs when the restart round limit is exceeded' {
+        $result = & $script:ResumeInvoker -Phase 'RebootPending' -Round 3
+        $result.ExitCode | Should -Be 1
+        $result.Calls | Should -Contain 'CleanupRestore=VM1;VM2'
+        ($result.Calls -match '^Install=').Count | Should -Be 0
+        $result.Calls | Should -Not -Contain 'Restart'
+    }
+}

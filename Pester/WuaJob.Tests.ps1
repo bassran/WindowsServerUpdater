@@ -129,7 +129,7 @@ Describe 'WUA job orchestration' {
             $script:JobScripts[$scriptName] = [scriptblock]::Create($jobScriptText)
 
             $prefix = @'
-param($Filter, [bool]$PreviewOnly, $MockSession, [scriptblock]$JobScript)
+param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly = $false, [string[]]$RequiredUpdateIds = @(), $MockSession, [scriptblock]$JobScript)
 function New-Object {
     param([string]$ComObject)
     if ($ComObject -eq 'Microsoft.Update.Session') {
@@ -150,7 +150,7 @@ function New-Object {
                 $definitions['New-WuaUpdateResult'].Extent.Text
             ) -join [Environment]::NewLine
             $suffix = @'
-& $JobScript $Filter $PreviewOnly
+& $JobScript $Filter $PreviewOnly $DownloadOnly ($RequiredUpdateIds -join ',')
 '@
             $script:JobInvokers[$scriptName] = [scriptblock]::Create(
                 $prefix + [Environment]::NewLine + $functionText + [Environment]::NewLine + $suffix
@@ -336,6 +336,45 @@ function New-Object {
             $result.Outcome | Should -Be 'Succeeded' -Because $scriptName
             $result.Allowed | Should -Be 2 -Because $scriptName
             $result.Selected | Should -Be 0 -Because $scriptName
+            $session.Downloader.DownloadCallCount | Should -Be 0 -Because $scriptName
+            $session.Installer.InstallCallCount | Should -Be 0 -Because $scriptName
+        }
+    }
+
+    It 'stops after download when download-only is requested' {
+        foreach ($scriptName in $script:JobInvokers.Keys) {
+            $session = New-MockWuaSession
+            $result = & $script:JobInvokers[$scriptName] -Filter 'IsInstalled=0' -PreviewOnly $false -DownloadOnly $true -MockSession $session -JobScript $script:JobScripts[$scriptName]
+            $result.Outcome | Should -Be 'Succeeded' -Because $scriptName
+            $result.ExitCode | Should -Be 0 -Because $scriptName
+            $result.Downloaded | Should -Be 2 -Because $scriptName
+            $result.Installed | Should -Be 0 -Because $scriptName
+            @($result.SelectedUpdateIds).Count | Should -Be 2 -Because $scriptName
+            $session.Downloader.DownloadCallCount | Should -Be 1 -Because $scriptName
+            $session.Installer.InstallCallCount | Should -Be 0 -Because $scriptName
+        }
+    }
+
+    It 'installs only previously downloaded update IDs' {
+        foreach ($scriptName in $script:JobInvokers.Keys) {
+            $session = New-MockWuaSession
+            $requiredId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
+            $result = & $script:JobInvokers[$scriptName] -Filter 'IsInstalled=0' -PreviewOnly $false -RequiredUpdateIds @($requiredId) -MockSession $session -JobScript $script:JobScripts[$scriptName]
+            $result.Outcome | Should -Be 'Succeeded' -Because $scriptName
+            $result.Selected | Should -Be 1 -Because $scriptName
+            $result.Downloaded | Should -Be 1 -Because $scriptName
+            $result.Installed | Should -Be 1 -Because $scriptName
+            $result.SelectedUpdateIds | Should -Contain $requiredId -Because $scriptName
+        }
+    }
+
+    It 'aborts when a previously downloaded update is missing' {
+        foreach ($scriptName in $script:JobInvokers.Keys) {
+            $session = New-MockWuaSession
+            $missingId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+            $result = & $script:JobInvokers[$scriptName] -Filter 'IsInstalled=0' -PreviewOnly $false -RequiredUpdateIds @($missingId) -MockSession $session -JobScript $script:JobScripts[$scriptName]
+            $result.Outcome | Should -Be 'Unknown' -Because $scriptName
+            $result.ExitCode | Should -Be 3 -Because $scriptName
             $session.Downloader.DownloadCallCount | Should -Be 0 -Because $scriptName
             $session.Installer.InstallCallCount | Should -Be 0 -Because $scriptName
         }

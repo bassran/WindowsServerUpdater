@@ -77,8 +77,12 @@ try {
 
         $acl = Get-Acl $targetFile -ErrorAction Stop
         $acl.SetAccessRuleProtection($true, $false)
+        foreach ($rule in @($acl.Access)) {
+            [void]$acl.RemoveAccessRule($rule)
+        }
         $acl.AddAccessRule($ruleSystem)
         $acl.AddAccessRule($ruleAdmins)
+        $acl.SetOwner($sidAdmins)
         Set-Acl -Path $targetFile -AclObject $acl -ErrorAction Stop
     }
 
