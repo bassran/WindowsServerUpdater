@@ -156,7 +156,7 @@ function Write-Log {
         # Logging must not abort the main run.
     }
     switch ($Level) {
-        'Info'    { Write-Output $line }
+        'Info'    { Write-Host $line }
         'Verbose' { Write-Verbose $line }
         'Warning' { Write-Warning $line }
         # Error stream without aborting the run (despite ErrorActionPreference=Stop).
@@ -328,7 +328,16 @@ function Write-UpdateState {
     if (-not (Test-Path -LiteralPath $script:StateDirectory)) {
         New-Item -ItemType Directory -Path $script:StateDirectory -Force | Out-Null
     }
-    $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $script:StateFile -Encoding UTF8
+    $tempFile = Join-Path $script:StateDirectory ("state_{0}.tmp" -f [guid]::NewGuid().ToString('N'))
+    try {
+        $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tempFile -Encoding UTF8 -ErrorAction Stop
+        Move-Item -LiteralPath $tempFile -Destination $script:StateFile -Force -ErrorAction Stop
+    }
+    finally {
+        if (Test-Path -LiteralPath $tempFile) {
+            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+        }
+    }
     Write-Log -Level Verbose "Zustand geschrieben: $script:StateFile (Phase=$($State.Phase), Runde=$($State.Round))"
 }
 
@@ -747,6 +756,8 @@ function Invoke-Initial {
     } catch {
         Write-Log -Level Error "Windows Update nicht abgeschlossen: $_"
         Invoke-VmRestore -VmNames $allVms
+        Remove-ResumeTask -TaskName $ResumeTaskName
+        Remove-UpdateState
         if ($SendEmail) {
             Send-LogByMail -LogFilePath $script:LogFile `
                 -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Windows Update fehlgeschlagen)" `
@@ -880,6 +891,8 @@ function Invoke-Resume {
         } catch {
             Write-Log -Level Error "Windows Update in Runde $round fehlgeschlagen: $_"
             Invoke-VmRestore -VmNames $savedVms
+            Remove-ResumeTask -TaskName $ResumeTaskName
+            Remove-UpdateState
             if ($emailCfg.SendEmail) {
                 Send-LogByMail -LogFilePath $script:LogFile `
                     -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Update in Runde $round fehlgeschlagen)" `
@@ -958,8 +971,8 @@ try {
     }
     Write-Log -Level Verbose 'Mutex acquired: Global\HyperVHostUpdate_Mutex'
 } catch {
-    Write-Log -Level Warning "Mutex konnte nicht erstellt werden ($_): Einzelinstanz-Pruefung deaktiviert."
-    $mutex = $null
+    Write-Log -Level Error "Mutex konnte nicht erstellt werden ($_): Abschluss aus Sicherheitsgruenden."
+    exit 2
 }
 
 Remove-OldLogs -RetentionDays $LogRetentionDays
@@ -973,8 +986,8 @@ if (Test-Path -LiteralPath $script:StateFile) {
         $script:State = Get-Content -LiteralPath $script:StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
         Write-Log -Level Verbose "Zustandsdatei gelesen: $($script:State.Phase) / Runde $($script:State.Round)"
     } catch {
-        Write-Log -Level Warning "Zustandsdatei nicht lesbar ($_) - Starte neu."
-        $script:State = $null
+        Write-Log -Level Error "Zustandsdatei nicht lesbar ($_): Abschluss aus Sicherheitsgruenden."
+        exit 2
     }
 }
 
