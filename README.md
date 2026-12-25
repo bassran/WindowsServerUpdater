@@ -156,8 +156,9 @@ Nach einem Abbruch oder `UpdateTimeout` zuerst den WUA-Zustand prüfen. Erst dan
 
 Beide Skripte verwenden dieselbe Allowlist-Logik und die native WUA-COM-API (`Microsoft.Update.Session`) – es sind keine externen PowerShell-Module erforderlich.
 
-- **Allowlist:** Freigegeben sind Sicherheits-/kritische Updates, Servicing-Stack-Updates, kumulative Qualitätsupdates und Quality Rollups sowie .NET-Updates. Treiber, Previews sowie Feature-Upgrades und Feature Packs werden ausgeschlossen.
-- **Lokalisierung und unbekannte Updates:** Englische und deutsche Kategorienamen werden berücksichtigt. Bei der allgemeinen Kategorie `Updates` muss zusätzlich der Titel zur Allowlist passen. Updates ohne erkennbare freigegebene Kategorie werden mit Begründung im Log übersprungen.
+- **Allowlist:** Freigegeben sind Sicherheits-/kritische Updates, Servicing-Stack-Updates, kumulative Qualitätsupdates und Quality Rollups sowie .NET-Updates. Previews sowie Feature-Upgrades und Feature Packs werden ausgeschlossen.
+- **Kategorisierung:** Die Sprach-unabhängige Auswahl erfolgt primär über WUA-`CategoryID`-GUIDs; englische und deutsche Kategorienamen dienen als Fallback. Die Security-/Critical-Kategorie hat Vorrang vor dem Wort `Driver` im Titel, die echte `Drivers`-Kategorie bleibt dagegen immer ausgeschlossen. Bei `Updates` und `Update Rollups` muss zusätzlich der Titel zur Quality-Allowlist passen.
+- **Skript- und State-Sicherheit:** Skript-, Log-, Mailschlüssel- und State-Pfade werden auf FullControl ausschließlich für SYSTEM und Administratoren beschränkt. Vor dem Lesen wird der State-Besitzer geprüft; ein nicht vertrauenswürdiger Besitzer führt zum Abbruch. Unsichere Pfade werden im normalen Lauf repariert, unter `-WhatIf` jedoch nicht verändert und stattdessen abgelehnt. Ein dedizierter Skriptordner wird empfohlen.
 - **`-PreviewOnly`:** Suche und Protokollierung der `ALLOW`-/`SKIP`-Entscheidungen ohne Installation, Neustart, VM-, Task-, State-, Cleanup-, Adapter- oder E-Mail-Aktionen.
 - **Suchfilter:** Über `-UpdateFilterString` kann der WUA-Suchfilter angepasst werden (Standard: `IsInstalled=0 and IsHidden=0`).
 - **Timeout:** Die Update-Suche und -Installation läuft als Hintergrund-Job mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s), damit ein hängender WUA-Dienst das Skript nicht blockieren kann.
@@ -387,8 +388,9 @@ After an abort or `UpdateTimeout`, verify the WUA state first. Only then continu
 
 Both scripts use the same allowlist logic and the native WUA COM API (`Microsoft.Update.Session`) – no external PowerShell modules are required.
 
-- **Allowlist:** Security/critical updates, servicing-stack updates, cumulative quality updates and quality rollups, and .NET updates are allowed. Drivers, previews, feature upgrades, and feature packs are excluded.
-- **Localization and unknown updates:** English and German category names are recognized. The general `Updates` category additionally requires an allowlisted title. Updates without a recognized allowlisted category are skipped with a logged reason.
+- **Allowlist:** Security/critical updates, servicing-stack updates, cumulative quality updates and quality rollups, and .NET updates are allowed. Previews, feature upgrades, and feature packs are excluded.
+- **Categorization:** Selection primarily uses language-independent WUA `CategoryID` GUIDs; English and German category names are fallbacks. Security/Critical classification takes precedence over the word `Driver` in the title, while the actual `Drivers` classification remains excluded. `Updates` and `Update Rollups` additionally require an allowlisted quality title.
+- **Script and state security:** Script, log, mail-key, and state paths are restricted to FullControl for SYSTEM and Administrators only. The state owner is verified before reading; an untrusted owner aborts the run. Insecure paths are repaired during normal runs but are rejected rather than changed under `-WhatIf`. A dedicated script folder is recommended.
 - **`-PreviewOnly`:** Searches and logs `ALLOW`/`SKIP` decisions without installation, reboot, VM, task, state, cleanup, adapter, or email actions.
 - **Search filter:** The WUA search filter can be customized via `-UpdateFilterString` (default: `IsInstalled=0 and IsHidden=0`).
 - **Timeout:** Update search and installation run as a background job with a configurable timeout (`-UpdateTimeoutSeconds`, default 7200s) so that a hanging WUA service cannot block the script.

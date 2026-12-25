@@ -260,6 +260,126 @@ function Send-LogByMail {
 # Helper functions
 # ---------------------------------------------------------------------------
 
+function Get-UpdateSid {
+    param([string]$Value)
+    return New-Object System.Security.Principal.SecurityIdentifier -ArgumentList $Value
+}
+
+function Test-UpdateOwner {
+    param($Acl)
+    $owner = $Acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    return @('S-1-5-18', 'S-1-5-32-544') -contains $owner.Value
+}
+
+function Test-UpdateAcl {
+    param($Acl)
+
+    $systemSid = Get-UpdateSid -Value 'S-1-5-18'
+    $adminSid = Get-UpdateSid -Value 'S-1-5-32-544'
+    $systemFullControl = $false
+    $adminFullControl = $false
+    foreach ($rule in @($Acl.Access)) {
+        if ([string]$rule.AccessControlType -ne 'Allow') {
+            return $false
+        }
+        $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier])
+        $fullControl = ([string]$rule.FileSystemRights -eq 'FullControl')
+        if ($sid.Value -eq $systemSid.Value) {
+            $systemFullControl = $systemFullControl -or $fullControl
+        }
+        elseif ($sid.Value -eq $adminSid.Value) {
+            $adminFullControl = $adminFullControl -or $fullControl
+        }
+        else {
+            return $false
+        }
+    }
+    return $systemFullControl -and $adminFullControl
+}
+
+function Protect-UpdatePath {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [string]$Path,
+        [switch]$RequireTrustedOwner
+    )
+
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $ownerTrusted = Test-UpdateOwner -Acl $acl
+    if ($RequireTrustedOwner -and -not $ownerTrusted) {
+        throw "Besitzer von '$Path' ist nicht SYSTEM oder Administratoren. Zugriff aus Sicherheitsgruenden verweigert."
+    }
+    $aclTrusted = Test-UpdateAcl -Acl $acl
+    if ($ownerTrusted -and $aclTrusted) {
+        return $true
+    }
+    if (-not $PSCmdlet.ShouldProcess($Path, 'Besitzer und ACL auf SYSTEM/Administratoren beschraenken')) {
+        throw "Pfad '$Path' ist nicht ausreichend abgesichert; im WhatIf-Modus wird nichts geaendert."
+    }
+
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in @($acl.Access)) {
+        [void]$acl.RemoveAccessRule($rule)
+    }
+    $systemSid = Get-UpdateSid -Value 'S-1-5-18'
+    $adminSid = Get-UpdateSid -Value 'S-1-5-32-544'
+    $inheritance = [System.Security.AccessControl.InheritanceFlags]::None
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    }
+    $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $propagation = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    foreach ($sid in @($systemSid, $adminSid)) {
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule -ArgumentList $sid, $rights, $inheritance, $propagation, $allow
+        [void]$acl.AddAccessRule($rule)
+    }
+    $acl.SetOwner($adminSid)
+    Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+    return $true
+}
+
+function Initialize-UpdateSecurity {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [string]$ScriptPath,
+        [string]$StateDirectory,
+        [string]$LogDirectory = '',
+        [string]$LogFile = ''
+    )
+
+    $scriptDirectory = Split-Path -Path $ScriptPath -Parent
+    $paths = @($scriptDirectory, $ScriptPath)
+    if (-not [string]::IsNullOrWhiteSpace($LogDirectory) -and (Test-Path -LiteralPath $LogDirectory)) {
+        $paths += $LogDirectory
+    }
+    if (-not [string]::IsNullOrWhiteSpace($LogFile) -and (Test-Path -LiteralPath $LogFile)) {
+        $paths += $LogFile
+    }
+    foreach ($fileName in @('mail_aes.key', 'mail_password.enc')) {
+        $path = Join-Path $scriptDirectory $fileName
+        if (Test-Path -LiteralPath $path) {
+            $paths += $path
+        }
+    }
+    foreach ($path in $paths) {
+        Protect-UpdatePath -Path $path -WhatIf:$WhatIfPreference | Out-Null
+    }
+
+    if (-not (Test-Path -LiteralPath $StateDirectory)) {
+        if (-not $PSCmdlet.ShouldProcess($StateDirectory, 'State-Verzeichnis anlegen')) {
+            return $false
+        }
+        New-Item -ItemType Directory -Path $StateDirectory -Force -ErrorAction Stop | Out-Null
+    }
+    Protect-UpdatePath -Path $StateDirectory -RequireTrustedOwner -WhatIf:$WhatIfPreference | Out-Null
+    $stateFile = Join-Path $StateDirectory 'state.json'
+    if (Test-Path -LiteralPath $stateFile) {
+        Protect-UpdatePath -Path $stateFile -RequireTrustedOwner -WhatIf:$WhatIfPreference | Out-Null
+    }
+    return $true
+}
+
 function Test-Admin {
     $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -346,18 +466,32 @@ function Get-UpdatePolicyDecision {
     }
 
     $categoryNames = @()
+    $categoryIds = @()
+    $categories = @()
     foreach ($category in @(Get-UpdatePropertyValue -InputObject $Update -Name 'Categories')) {
         $name = Get-UpdatePropertyValue -InputObject $category -Name 'Name'
         if ($null -eq $name -and $category -is [string]) {
             $name = $category
         }
-        if (-not [string]::IsNullOrWhiteSpace([string]$name)) {
+        $id = Get-UpdatePropertyValue -InputObject $category -Name 'CategoryID'
+        $normalizedName = [string]$name
+        if (-not [string]::IsNullOrWhiteSpace($normalizedName)) {
+            $normalizedName = $normalizedName.Trim().ToLowerInvariant() -replace '\s+', ' '
             $categoryNames += [string]$name
         }
+        $normalizedId = [string]$id
+        if (-not [string]::IsNullOrWhiteSpace($normalizedId)) {
+            $normalizedId = $normalizedId.Trim().ToUpperInvariant()
+            $categoryIds += $normalizedId
+        }
+        if (-not [string]::IsNullOrWhiteSpace($normalizedName) -or -not [string]::IsNullOrWhiteSpace($normalizedId)) {
+            $categories += [pscustomobject]@{
+                Name = [string]$name
+                NormalizedName = $normalizedName
+                Id = $normalizedId
+            }
+        }
     }
-    $normalizedCategories = @($categoryNames | ForEach-Object {
-        $_.Trim().ToLowerInvariant() -replace '\s+', ' '
-    })
 
     $isBeta = $false
     $betaValue = Get-UpdatePropertyValue -InputObject $Update -Name 'IsBeta'
@@ -370,42 +504,57 @@ function Get-UpdatePolicyDecision {
     $featurePattern = '(?i)\b(?:feature\s+update|feature\s+upgrade|feature\s+pack|funktionsupdate\w*|upgrade\w*)\b'
     $qualityPattern = '(?i)(servicing[ -]stack|wartungs[ -]?stack|cumulative\s+update|kumulatives\s+update|quality\s+update|qualit(?:\u00e4|ae)tsupdate|monthly\s+quality|monthly\s+rollup|update\s+rollup|security\s+only\s+update|security\s+monthly|\.NET\s+Framework\b|\.NET\s+(?:Core|Desktop\s+Runtime|Runtime)\b|\.NET\s*\d|security\s+update|sicherheitsupdate|critical\s+update|kritisches\s+update)'
 
-    $isAllowed = $false
-    $reason = ''
-    $securityCategory = @($normalizedCategories | Where-Object {
-        @('security updates', 'security update', 'sicherheitsupdates', 'sicherheitsupdate', 'critical updates', 'critical update', 'kritische updates', 'kritische update', 'kritisches update') -contains $_
+    $securityCategoryIds = @('0FA1201D-4330-4FA8-8AE9-B877473B6441', 'E6CF1350-C01B-414D-A61F-263D14D133B4')
+    $securityCategoryNames = @('security updates', 'security update', 'sicherheitsupdates', 'sicherheitsupdate', 'critical updates', 'critical update', 'kritische updates', 'kritische update', 'kritisches update')
+    $generalCategoryIds = @('CD5FFD1E-E932-4E3A-BF74-18BF0B1BBD83')
+    $generalCategoryNames = @('updates', 'update', 'wichtige updates', 'wichtiges update')
+    $rollupCategoryIds = @('28BC880E-0592-4CBF-8F95-C79B17911D5F')
+    $rollupCategoryNames = @('update rollups', 'update rollup', 'updaterollups', 'updaterollup', 'update-rollups', 'update-rollup')
+    $driverCategoryIds = @('EBFC1FC5-71A4-4F7B-9ACA-3B9A503104A0')
+    $driverCategoryNames = @('drivers', 'driver', 'treiber')
+    $previewCategoryNames = @('preview', 'previews', 'vorabversion', 'vorschau', 'insider preview')
+    $featureCategoryIds = @('B54E7D24-7ADD-428F-8B75-90A396FA584F')
+    $featureCategoryNames = @('upgrades', 'upgrade', 'feature packs', 'feature pack', 'featurepacks', 'featurepack', 'feature updates', 'feature update', 'funktionsupdates', 'funktionsupdate')
+
+    $securityCategory = @($categories | Where-Object {
+        $securityCategoryIds -contains $_.Id -or $securityCategoryNames -contains $_.NormalizedName
     } | Select-Object -First 1)
-    $generalCategory = @($normalizedCategories | Where-Object {
-        @('updates', 'update') -contains $_
+    $generalCategory = @($categories | Where-Object {
+        $generalCategoryIds -contains $_.Id -or $generalCategoryNames -contains $_.NormalizedName
     } | Select-Object -First 1)
-    $rollupCategory = @($normalizedCategories | Where-Object {
-        @('update rollups', 'update rollup', 'updaterollups', 'updaterollup') -contains $_
+    $rollupCategory = @($categories | Where-Object {
+        $rollupCategoryIds -contains $_.Id -or $rollupCategoryNames -contains $_.NormalizedName
     } | Select-Object -First 1)
-    $driverCategory = @($normalizedCategories | Where-Object {
-        @('drivers', 'driver', 'treiber') -contains $_
+    $driverCategory = @($categories | Where-Object {
+        $driverCategoryIds -contains $_.Id -or $driverCategoryNames -contains $_.NormalizedName
     } | Select-Object -First 1)
-    $previewCategory = @($normalizedCategories | Where-Object {
-        @('preview', 'previews', 'vorabversion', 'vorschau', 'insider preview') -contains $_
+    $previewCategory = @($categories | Where-Object {
+        $previewCategoryNames -contains $_.NormalizedName
     } | Select-Object -First 1)
-    $featureCategory = @($normalizedCategories | Where-Object {
-        @('upgrades', 'upgrade', 'feature packs', 'feature pack', 'featurepacks', 'featurepack', 'feature updates', 'feature update', 'funktionsupdates', 'funktionsupdate') -contains $_
+    $featureCategory = @($categories | Where-Object {
+        $featureCategoryIds -contains $_.Id -or $featureCategoryNames -contains $_.NormalizedName
     } | Select-Object -First 1)
 
+    $isAllowed = $false
+    $reason = ''
     if ([string]::IsNullOrWhiteSpace($title)) {
         $reason = 'Denied: the update title is missing.'
     }
     elseif ($isBeta -or $previewCategory.Count -gt 0 -or $title -match $previewPattern) {
         $reason = 'Denied: preview updates are excluded.'
     }
-    elseif ($driverCategory.Count -gt 0 -or $title -match $driverPattern) {
-        $reason = 'Denied: drivers are excluded.'
+    elseif ($driverCategory.Count -gt 0) {
+        $reason = 'Denied: the Drivers classification is excluded.'
     }
     elseif ($featureCategory.Count -gt 0 -or $title -match $featurePattern) {
         $reason = 'Denied: feature upgrades and feature packs are excluded.'
     }
     elseif ($securityCategory.Count -gt 0) {
         $isAllowed = $true
-        $reason = "Allowed by security/critical category '$($securityCategory[0])'."
+        $reason = 'Allowed by security/critical classification.'
+    }
+    elseif ($title -match $driverPattern) {
+        $reason = 'Denied: drivers are excluded.'
     }
     elseif ($generalCategory.Count -gt 0 -or $rollupCategory.Count -gt 0) {
         if ($title -match $qualityPattern) {
@@ -417,8 +566,8 @@ function Get-UpdatePolicyDecision {
         }
     }
     else {
-        $categoryText = if ($categoryNames.Count -gt 0) { $categoryNames -join ', ' } else { '(none)' }
-        $reason = "Denied: no allowlisted category was found ($categoryText)."
+        $categoryText = if ($categoryNames.Count -gt 0) { $categoryNames -join ', ' } elseif ($categoryIds.Count -gt 0) { $categoryIds -join ', ' } else { '(none)' }
+        $reason = "Denied: no allowlisted category was found ($categoryText)"
     }
 
     $parsedUpdateID = [guid]::Empty
@@ -433,6 +582,7 @@ function Get-UpdatePolicyDecision {
         RevisionNumber = $revisionNumber
         KbIds = [string[]]$kbIds
         CategoryNames = [string[]]$categoryNames
+        CategoryIds = [string[]]$categoryIds
         IsBeta = $isBeta
         IsAllowed = $isAllowed
         Reason = $reason
@@ -442,7 +592,7 @@ function Get-UpdatePolicyDecision {
 function Write-UpdatePolicyDecision {
     param($Decision)
 
-    $categoryText = if (@($Decision.CategoryNames).Count -gt 0) { @($Decision.CategoryNames) -join ', ' } else { '(none)' }
+    $categoryText = if (@($Decision.CategoryNames).Count -gt 0) { @($Decision.CategoryNames) -join ', ' } elseif (@($Decision.CategoryIds).Count -gt 0) { @($Decision.CategoryIds) -join ', ' } else { '(none)' }
     if ($Decision.IsAllowed) {
         Write-Log "ALLOW: $($Decision.Title) [$categoryText] - $($Decision.Reason)"
     }
@@ -465,6 +615,7 @@ function Write-UpdateState {
     try {
         $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tempFile -Encoding UTF8 -ErrorAction Stop
         Move-Item -LiteralPath $tempFile -Destination $script:StateFile -Force -ErrorAction Stop
+        Protect-UpdatePath -Path $script:StateFile -WhatIf:$WhatIfPreference | Out-Null
     }
     finally {
         if (Test-Path -LiteralPath $tempFile) {
@@ -1704,6 +1855,18 @@ try {
     Write-Log -Level Verbose 'Mutex acquired: Global\HyperVHostUpdate_Mutex'
 } catch {
     Write-Log -Level Error "Mutex konnte nicht erstellt werden ($_): Abschluss aus Sicherheitsgruenden."
+    exit 2
+}
+
+$securityScriptPath = $PSCommandPath
+if ([string]::IsNullOrWhiteSpace($securityScriptPath)) {
+    $securityScriptPath = Join-Path $script:ScriptDir 'Update-HyperVHost.ps1'
+}
+try {
+    Initialize-UpdateSecurity -ScriptPath $securityScriptPath -StateDirectory $StateDirectory -LogDirectory $LogDirectory -LogFile $script:LogFile -WhatIf:$WhatIfPreference | Out-Null
+}
+catch {
+    Write-Log -Level Error "Skript- oder State-Pfade sind nicht sicher ($_): Abschluss aus Sicherheitsgruenden."
     exit 2
 }
 
