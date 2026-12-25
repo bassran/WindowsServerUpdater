@@ -2,9 +2,9 @@
 # ======================================================================================================
 #  WindowsUpdateFull.ps1
 # .SYNOPSIS: Performs a state-based Windows system update with resume handling.
-#            Installs only allowlisted security and quality updates. Prerequisites
-#            are installed only when required, restarts only when pending, and a
-#            status email is sent to the specified recipient.
+#            Installs only allowlisted security and quality updates via the
+#            native WUA COM API (no external module required). Restarts only
+#            when pending, and a status email is sent to the specified recipient.
 # .REQUIRES: Windows 10 Version 1809 or higher, Windows Server 2019 or higher, PowerShell 5.1 or higher
 # .AUTHOR:   bassran
 # .REVISION: 12/25/2026
@@ -24,9 +24,12 @@ param(
     [ValidateRange(0, 600)]
     [int]$StartupDelaySeconds = 60,
 
-    [switch]$PreviewOnly,
+    [string]$UpdateFilterString = 'IsInstalled=0 and IsHidden=0',
 
-    [switch]$RequireExactPSWindowsUpdate
+    [ValidateRange(0, 43200)]
+    [int]$UpdateTimeoutSeconds = 7200,
+
+    [switch]$PreviewOnly
 )
 
 Set-StrictMode -Version Latest
@@ -436,7 +439,6 @@ function New-UpdateState {
         LogFile = $logFile
         LastNote = ''
         RestartNetworkAdapter = @($RestartNetworkAdapter)
-        RequireExactPSWindowsUpdate = [bool]$RequireExactPSWindowsUpdate
     }
 }
 
@@ -600,7 +602,8 @@ function Register-UpdateResume {
         RestartNetworkAdapter = @($script:State.RestartNetworkAdapter)
         ResumeTaskName = $ResumeTaskName
         StartupDelaySeconds = $StartupDelaySeconds
-        RequireExactPSWindowsUpdate = [bool]$RequireExactPSWindowsUpdate
+        UpdateFilterString = $UpdateFilterString
+        UpdateTimeoutSeconds = $UpdateTimeoutSeconds
     }
     $taskReady = Add-ResumeTask -TaskName $ResumeTaskName -ScriptPath $scriptPath -Parameters $resumeParameters
     if (-not $taskReady) {
@@ -608,131 +611,170 @@ function Register-UpdateResume {
     }
 }
 
-function Test-PSWindowsUpdateCommandCompatibility {
-    $requiredParameters = @{
-        'Get-WindowsUpdate' = @('IgnoreReboot')
-        'Install-WindowsUpdate' = @('Criteria', 'AcceptAll', 'IgnoreReboot', 'AutoReboot')
-    }
-    $missing = @()
-
-    foreach ($commandName in $requiredParameters.Keys) {
-        try {
-            $command = Get-Command -Name $commandName -ErrorAction Stop
-        }
-        catch {
-            $missing += "$commandName (command)"
-            continue
-        }
-
-        if ($command.CommandType -eq 'Alias') {
-            $command = $command.ResolvedCommand
-        }
-        foreach ($parameterName in $requiredParameters[$commandName]) {
-            if ($null -eq $command -or -not $command.Parameters.ContainsKey($parameterName)) {
-                $missing += "$commandName`:-$parameterName"
-            }
-        }
-    }
-
-    if ($missing.Count -gt 0) {
-        throw "PSWindowsUpdate compatibility check failed. Missing: $($missing -join ', '). No updates will be installed."
-    }
-    return $true
-}
-
-function Test-UpdateObjectCompatibility {
-    param($Update)
-
-    $missing = @()
-    if ($null -eq $Update) {
-        throw 'PSWindowsUpdate returned no update object for the compatibility check.'
-    }
-
-    foreach ($propertyName in @('Title', 'Categories', 'Identity', 'KBArticleIDs', 'IsBeta')) {
-        if ($null -eq $Update.PSObject.Properties[$propertyName]) {
-            $missing += $propertyName
-        }
-    }
-
-    $identity = Get-UpdatePropertyValue -InputObject $Update -Name 'Identity'
-    if ($null -eq $identity) {
-        if ($missing -notcontains 'Identity') {
-            $missing += 'Identity'
-        }
-    }
-    else {
-        foreach ($propertyName in @('UpdateID', 'RevisionNumber')) {
-            if ($null -eq $identity.PSObject.Properties[$propertyName]) {
-                $missing += "Identity.$propertyName"
-            }
-        }
-    }
-
-    if ($missing.Count -gt 0) {
-        throw "PSWindowsUpdate returned an incompatible update object. Missing: $($missing -join ', '). No updates will be installed."
-    }
-    return $true
-}
-
-function Import-PSWindowsUpdate {
-    [CmdletBinding()]
+function Invoke-WuaUpdateJob {
     param(
-        [switch]$AllowInstall,
-        [switch]$RequireExact
+        [string]$Filter,
+        [int]$TimeoutSeconds,
+        [switch]$PreviewOnly
     )
 
-    $preferredVersion = [version]'2.2.1.5'
-    $availableModules = @(Get-Module -ListAvailable -Name PSWindowsUpdate -ErrorAction Stop)
-    $selectedModules = @($availableModules | Where-Object { $_.Version -eq $preferredVersion } | Select-Object -First 1)
+    $mode = if ($PreviewOnly) { 'Preview' } else { 'Install' }
+    Write-Log "Windows Update: $mode search with filter '$Filter' (Timeout: ${TimeoutSeconds}s) ..."
+    $policyInitialization = [scriptblock]::Create(@(
+        'function Get-UpdatePropertyValue {'
+        ${function:Get-UpdatePropertyValue}.ToString()
+        '}'
+        'function Get-UpdatePolicyDecision {'
+        ${function:Get-UpdatePolicyDecision}.ToString()
+        '}'
+    ) -join [Environment]::NewLine)
+    $jobArguments = @($Filter, [bool]$PreviewOnly)
 
-    if ($selectedModules.Count -eq 0 -and $AllowInstall -and $availableModules.Count -eq 0) {
-        Write-Log 'PSWindowsUpdate not found - installing exact version 2.2.1.5...'
-        Install-Module -Name PSWindowsUpdate -RequiredVersion '2.2.1.5' -Force -Scope AllUsers -ErrorAction Stop | Out-Null
-        $availableModules = @(Get-Module -ListAvailable -Name PSWindowsUpdate -ErrorAction Stop)
-        $selectedModules = @($availableModules | Where-Object { $_.Version -eq $preferredVersion } | Select-Object -First 1)
+    $job = Start-Job -Name 'WindowsUpdateFull_WUA' -InitializationScript $policyInitialization -ScriptBlock {
+        param($Filter, [bool]$PreviewOnly)
+        $ErrorActionPreference = 'Stop'
+        $progressPreference = 'SilentlyContinue'
+
+        $session = $null
+        $searcher = $null
+        $downloader = $null
+        $installer = $null
+        $selectedUpdates = $null
+        try {
+            $session = New-Object -ComObject 'Microsoft.Update.Session'
+            $searcher = $session.CreateUpdateSearcher()
+            $searcher.Online = $true
+            $searchResult = $searcher.Search($Filter)
+            $updateCount = [int]$searchResult.Updates.Count
+            $decisions = @()
+            $installedCount = 0
+            $rebootRequired = $false
+
+            if (-not $PreviewOnly -and $updateCount -gt 0) {
+                $selectedUpdates = New-Object -ComObject 'Microsoft.Update.UpdateColl'
+            }
+
+            foreach ($update in $searchResult.Updates) {
+                $decision = Get-UpdatePolicyDecision -Update $update
+                $decisions += $decision
+                if (-not $PreviewOnly -and $decision.IsAllowed) {
+                    $selectedUpdates.Add($update) | Out-Null
+                }
+            }
+
+            $allowedCount = @($decisions | Where-Object { $_.IsAllowed }).Count
+            if (-not $PreviewOnly -and $null -ne $selectedUpdates -and [int]$selectedUpdates.Count -gt 0) {
+                foreach ($update in $selectedUpdates) {
+                    if (-not $update.EulaAccepted) {
+                        $update.AcceptEula()
+                    }
+                }
+
+                $downloader = $session.CreateUpdateDownloader()
+                $downloader.Updates = $selectedUpdates
+                $downloadResult = $downloader.Download()
+                if ([int]$downloadResult.HResult -ne 0) {
+                    $hr = [Convert]::ToString([int]$downloadResult.HResult, 16)
+                    throw "Download fehlgeschlagen (HRESULT 0x$hr)"
+                }
+
+                $installer = $session.CreateUpdateInstaller()
+                $installer.Updates = $selectedUpdates
+                $installResult = $installer.Install()
+                if ([int]$installResult.HResult -ne 0) {
+                    $hr = [Convert]::ToString([int]$installResult.HResult, 16)
+                    throw "Installation fehlgeschlagen (HRESULT 0x$hr)"
+                }
+                $installedCount = [int]$selectedUpdates.Count
+                $rebootRequired = [bool]$installResult.RebootRequired
+            }
+
+            return [pscustomobject]@{
+                Found = $updateCount
+                Installed = $installedCount
+                Allowed = $allowedCount
+                Decisions = @($decisions)
+                RebootRequired = $rebootRequired
+                PreviewOnly = [bool]$PreviewOnly
+            }
+        }
+        finally {
+            foreach ($com in @($installer, $downloader, $selectedUpdates, $searcher, $session)) {
+                if ($null -ne $com) {
+                    try {
+                        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($com) | Out-Null
+                    }
+                    catch { }
+                }
+            }
+        }
+    } -ArgumentList $jobArguments
+
+    try {
+        $done = Wait-Job -Job $job -Timeout $TimeoutSeconds
+        if (-not $done) {
+            Write-Log "Windows Update: Timeout nach ${TimeoutSeconds}s ueberschritten - Job wird abgebrochen." 'ERROR'
+            throw "Windows Update: Timeout nach ${TimeoutSeconds}s ueberschritten."
+        }
+
+        $result = Receive-Job -Job $job -ErrorAction Stop | Select-Object -Last 1
+        if ($null -eq $result) {
+            throw 'Windows Update: Job hat kein Ergebnis geliefert.'
+        }
+        return $result
+    }
+    finally {
+        Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-WindowsUpdate {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [string]$Filter,
+        [int]$TimeoutSeconds
+    )
+
+    if (-not $PSCmdlet.ShouldProcess('Windows Update', "Allowlisted Updates suchen und installieren (Filter: $Filter)")) {
+        Write-Log 'WhatIf: Windows Update NICHT ausgefuehrt.'
+        return $false
     }
 
-    if ($selectedModules.Count -eq 0 -and $availableModules.Count -gt 0 -and -not $RequireExact) {
-        $selectedModules = @($availableModules | Sort-Object -Property Version -Descending | Select-Object -First 1)
-        $selectedVersion = [version]$selectedModules[0].Version
-        $modulePath = [string]$selectedModules[0].Path
-        Write-Log "PSWindowsUpdate $selectedVersion detected instead of preferred version 2.2.1.5 at '$modulePath'. No module update will be installed; checking compatibility..." 'WARN'
+    $result = Invoke-WuaUpdateJob -Filter $Filter -TimeoutSeconds $TimeoutSeconds
+    foreach ($decision in @($result.Decisions)) {
+        Write-UpdatePolicyDecision -Decision $decision
     }
 
-    if ($selectedModules.Count -eq 0) {
-        $versions = @($availableModules | ForEach-Object { $_.Version.ToString() }) -join ', '
-        if ([string]::IsNullOrWhiteSpace($versions)) {
-            $versions = 'none'
+    if ([int]$result.Found -eq 0) {
+        Write-Log 'Windows Update: 0 Updates gefunden.'
+        if (Test-RebootPending) {
+            Write-Log 'Keine neuen Updates, aber das System meldet ausstehende Neustarts.'
+            return $true
         }
-        if ($RequireExact) {
-            throw "PSWindowsUpdate 2.2.1.5 is required in strict mode. Found: $versions."
-        }
-        if (-not $AllowInstall) {
-            throw "PSWindowsUpdate is not available. Found: $versions. Preview mode does not install a module."
-        }
-        throw "PSWindowsUpdate 2.2.1.5 is not available after the installation attempt. Found: $versions."
+        Write-Log 'Keine Updates, kein Neustart ausstehend.'
+        return $false
     }
 
-    $selectedVersion = [version]$selectedModules[0].Version
-    Import-Module -Name PSWindowsUpdate -RequiredVersion $selectedVersion -Force -ErrorAction Stop
-    $null = Test-PSWindowsUpdateCommandCompatibility
-    Write-Log "PSWindowsUpdate $selectedVersion loaded; command compatibility check passed."
+    if ([int]$result.Installed -eq 0) {
+        Write-Log "Windows Update: $($result.Found) Update(s) gefunden, keine allowlisted Installation erforderlich."
+        return (Test-RebootPending)
+    }
+
+    Write-Log "Windows Update: $($result.Installed) allowlisted Update(s) von $($result.Found) installiert."
+    if ([bool]$result.RebootRequired) {
+        Write-Log 'Windows Update meldet: Neustart erforderlich.'
+    }
+    return (([bool]$result.RebootRequired) -or (Test-RebootPending))
 }
 
 function Invoke-UpdatePreview {
     try {
         Write-Log 'Preview only: searching for updates without installing them.'
-        Import-PSWindowsUpdate -RequireExact:$RequireExactPSWindowsUpdate
-        $updates = @(Get-WindowsUpdate -IgnoreReboot)
-        if ($updates.Count -gt 0) {
-            $null = Test-UpdateObjectCompatibility -Update $updates[0]
-        }
-        $decisions = @($updates | ForEach-Object { Get-UpdatePolicyDecision -Update $_ })
-        foreach ($decision in $decisions) {
+        $result = Invoke-WuaUpdateJob -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds -PreviewOnly
+        foreach ($decision in @($result.Decisions)) {
             Write-UpdatePolicyDecision -Decision $decision
         }
-        $allowedCount = @($decisions | Where-Object { $_.IsAllowed }).Count
-        Write-Log ("Preview completed: {0} found, {1} allowlisted, {2} excluded. No updates, reboots, tasks, state, cleanup, adapters, or email were changed." -f $updates.Count, $allowedCount, ($updates.Count - $allowedCount))
+        Write-Log ("Preview completed: {0} found, {1} allowlisted, {2} excluded. No updates, reboots, tasks, state, cleanup, adapters, or email were changed." -f $result.Found, $result.Allowed, ([int]$result.Found - [int]$result.Allowed))
         return 0
     }
     catch {
@@ -754,37 +796,9 @@ function Invoke-Updates {
     }
 
     try {
-        Write-Log 'Checking PSWindowsUpdate availability and compatibility...'
-        Import-PSWindowsUpdate -AllowInstall -RequireExact:$RequireExactPSWindowsUpdate
+        $rebootNeeded = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
 
-        $ConfirmPreference = 'None'
-        Write-Log 'Searching for available Windows updates...'
-        $updates = @(Get-WindowsUpdate -IgnoreReboot)
-        if ($updates.Count -gt 0) {
-            $null = Test-UpdateObjectCompatibility -Update $updates[0]
-        }
-        $decisions = @($updates | ForEach-Object { Get-UpdatePolicyDecision -Update $_ })
-        $criteriaParts = @()
-        foreach ($decision in $decisions) {
-            Write-UpdatePolicyDecision -Decision $decision
-            if ($decision.IsAllowed) {
-                $criteriaParts += "(UpdateID = '$($decision.UpdateID)' and RevisionNumber = $($decision.RevisionNumber))"
-            }
-        }
-
-        if ($criteriaParts.Count -gt 0) {
-            $criteria = $criteriaParts -join ' or '
-            Write-Log ("Installing {0} allowlisted update(s) out of {1} found..." -f $criteriaParts.Count, $updates.Count)
-            Install-WindowsUpdate -Criteria $criteria -AcceptAll -IgnoreReboot -AutoReboot:$false | ForEach-Object {
-                Write-Log ('  Update: ' + $_.Title + ' - Status: ' + $_.Status)
-            }
-            Write-Log 'Allowlisted update installation completed.'
-        }
-        else {
-            Write-Log ("No allowlisted updates to install ({0} found, {1} excluded)." -f $updates.Count, $decisions.Count)
-        }
-
-        if (Test-RebootPending) {
+        if ($rebootNeeded) {
             $script:State.Phase = 'RebootPending'
             $script:State.LastNote = 'Updates installiert, Neustart ausstehend'
             Write-UpdateState $script:State
@@ -820,18 +834,8 @@ function Invoke-Initial {
         $script:State.LastNote = 'Initialer Start'
         Write-UpdateState $script:State
 
-        Write-Log 'Checking NuGet package provider...'
-        if (-not (Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue)) {
-            Write-Log 'Installing NuGet PackageProvider...'
-            Install-PackageProvider -Name NuGet -Force -ErrorAction Stop | Out-Null
-            Write-Log 'NuGet PackageProvider installed.'
-        }
-        else {
-            Write-Log 'NuGet PackageProvider already present.'
-        }
-
         $script:State.Phase = 'Updates'
-        $script:State.LastNote = 'Voraussetzungen abgeschlossen'
+        $script:State.LastNote = 'Initialisierung abgeschlossen'
         Write-UpdateState $script:State
         return Invoke-Updates
     }
@@ -956,10 +960,6 @@ elseif (Test-Path -LiteralPath $legacyStepFile) {
         Write-Log "Legacy-Schrittmarker konnte nicht migriert werden ($_): Abschluss aus Sicherheitsgruenden." 'ERROR'
         exit 2
     }
-}
-
-if ($null -ne $script:State -and $null -ne $script:State.PSObject.Properties['RequireExactPSWindowsUpdate']) {
-    $RequireExactPSWindowsUpdate = [bool]$script:State.RequireExactPSWindowsUpdate
 }
 
 $exitCode = 0

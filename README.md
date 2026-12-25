@@ -15,7 +15,7 @@ Dieses Repository enthält zwei unabhängige Update-Skripte und unterstützende 
 | Skript | Zweck |
 |--------|-------|
 | **`Update-HyperVHost.ps1`** | Aktualisiert einen **Hyper-V-Host**: Fahrt laufende VMs kontrolliert herunter, installiert freigegebene Sicherheits- und Qualitätsupdates über die WUA-COM-API, führt bei Bedarf mehrere Neustarts durch und startet die VMs anschließend wieder. Der Zustand wird über Neustarts hinweg per Zustandsdatei und Boot-Scheduled-Task persisted. |
-| **`WindowsUpdateFull.ps1`** | **Allgemeines** Update für physische Maschinen und normale VMs (NuGet bei Bedarf → freigegebene Sicherheits- und Qualitätsupdates via PSWindowsUpdate → bedarfsabhängige Neustarts/Resume → Cleanup) mit E-Mail-Bericht. Die VM-Behandlung auf dem Hyper-V-Host bleibt dem Hyper-V-Skript vorbehalten. |
+| **`WindowsUpdateFull.ps1`** | **Allgemeines** Update für physische Maschinen und normale VMs (freigegebene Sicherheits- und Qualitätsupdates via WUA-COM-API → bedarfsabhängige Neustarts/Resume → Cleanup) mit E-Mail-Bericht. Kein externes PowerShell-Modul erforderlich. Die VM-Behandlung auf dem Hyper-V-Host bleibt dem Hyper-V-Skript vorbehalten. |
 | **`Setup-MailPassword.ps1`** | Einmalige Einrichtung: Verschlüsselt das SMTP-Passwort (AES-256) und beschränkt die Dateiberechtigungen auf SYSTEM/Administratoren. |
 | **`Test-MailVersand.ps1`** | SMTP-Diagnosewerkzeug: Testet DNS, TCP-Konnektivität und sendet eine Test-E-Mail. |
 | **`WindowsUpdateFull_Starter.cmd`** | Starter für `WindowsUpdateFull.ps1` mit automatischer UAC-Erhöhung. |
@@ -97,8 +97,9 @@ Wenn du den Update-Prozess manuell abbrechen musst:
 
 Zustandsbasierte Ausführung mit bedarfsabhängigen Neustarts:
 
-- **Initial**: Prüft den NuGet-Paketprovider und installiert ihn nur bei Bedarf; für diesen Schritt ist kein eigener Neustart vorgesehen.
-- **Updates**: Prüft und installiert ausschließlich freigegebene Updates über `PSWindowsUpdate` mit Kompatibilitätsprüfung; eine Neuinstallation verwendet ausschließlich `2.2.1.5`. Danach wird der tatsächliche Neustartbedarf ausgewertet.
+- **Windows Update über WUA-COM-API**: Kein externes Modul erforderlich. Nur freigegebene Updates werden über die native `Microsoft.Update.Session`-COM-Schnittstelle gesucht, heruntergeladen und installiert. Läuft als Hintergrund-Job mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s).
+- **Initial**: Initialisiert den JSON-State; es sind keine zusätzlichen Voraussetzungen (z. B. NuGet oder PowerShell-Module) erforderlich.
+- **Updates**: Sucht und installiert ausschließlich freigegebene Updates über die WUA-COM-API. Danach wird der tatsächliche Neustartbedarf ausgewertet (WUA-Ergebnis und System-Flags).
 - **RebootPending**: Startet nur bei ausstehendem Neustart neu und setzt über einen Scheduled Task fort. Mehrere Neustart-Runden sind über `-MaxRestartRounds` begrenzbar (Standard 3).
 - **Cleanup**: Startet optional ausschließlich die über `-RestartNetworkAdapter` ausgewählten Netzwerkadapter neu, entfernt Task und State und versendet das Log per E-Mail.
 - **Robustheit**: Globaler Mutex, atomar geschriebener JSON-State unter `%ProgramData\WindowsUpdateScript\state.json`, WhatIf und sicherer Abbruch bei unlesbarem oder ungültigem State.
@@ -114,6 +115,8 @@ Zustandsbasierte Ausführung mit bedarfsabhängigen Neustarts:
 4. Führe `WindowsUpdateFull_Starter.cmd` als Administrator aus (oder direkt: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1`)
 5. Warte auf die Status-E-Mail
 
+Es ist keine Installation von PowerShell-Modulen (z. B. PSWindowsUpdate) oder des NuGet-Paketproviders erforderlich – das Skript verwendet ausschließlich die native WUA-COM-API.
+
 ### Parameter
 
 | Parameter | Standard | Beschreibung |
@@ -123,8 +126,9 @@ Zustandsbasierte Ausführung mit bedarfsabhängigen Neustarts:
 | `-StateDirectory` | `%ProgramData%\WindowsUpdateScript` | Verzeichnis für die JSON-Zustandsdatei |
 | `-ResumeTaskName` | `WindowsUpdate-Script` | Name des Scheduled Tasks für die Fortsetzung nach dem Start |
 | `-StartupDelaySeconds` | `60` | Wartezeit nach dem Systemstart vor dem Resume (0–600) |
-| `-PreviewOnly` | `$false` | Nur suchen und Entscheidungen protokollieren; installiert weder Modul/NuGet noch Updates und führt keine weiteren Aktionen aus |
-| `-RequireExactPSWindowsUpdate` | `$false` | Erzwingt optional exakt `2.2.1.5`; andere installierte Versionen brechen dann vor der Update-Suche ab |
+| `-UpdateFilterString` | `'IsInstalled=0 and IsHidden=0'` | WUA-Suchfilter für Updates |
+| `-UpdateTimeoutSeconds` | `7200` | Timeout für den Windows-Update-Job in Sekunden (0–43200) |
+| `-PreviewOnly` | `$false` | Nur suchen und Entscheidungen protokollieren; keine Installation, Neustarts, Tasks, State-, Cleanup-, Adapter- oder E-Mail-Aktionen |
 | `-WhatIf` | `$false` | Probelauf ohne Installationen, Neustarts, Task- oder State-Änderungen |
 
 Ein abschließender Netzwerkadapter-Neustart ist optional und wird nur für explizit benannte Adapter ausgeführt. Beispiel in einer administrativen PowerShell:
@@ -141,11 +145,13 @@ Ohne `-RestartNetworkAdapter` wird kein Adapter neu gestartet. Die Auswahl wird 
 
 ## Update-Auswahl und Preview (beide Skripte)
 
+Beide Skripte verwenden dieselbe Allowlist-Logik und die native WUA-COM-API (`Microsoft.Update.Session`) – es sind keine externen PowerShell-Module erforderlich.
+
 - **Allowlist:** Freigegeben sind Sicherheits-/kritische Updates, Servicing-Stack-Updates, kumulative Qualitätsupdates und Quality Rollups sowie .NET-Updates. Treiber, Previews sowie Feature-Upgrades und Feature Packs werden ausgeschlossen.
 - **Lokalisierung und unbekannte Updates:** Englische und deutsche Kategorienamen werden berücksichtigt. Bei der allgemeinen Kategorie `Updates` muss zusätzlich der Titel zur Allowlist passen. Updates ohne erkennbare freigegebene Kategorie werden mit Begründung im Log übersprungen.
-- **`-PreviewOnly`:** Suche und Protokollierung der `ALLOW`-/`SKIP`-Entscheidungen ohne Installation, Neustart, VM-, Task-, State-, Cleanup-, Adapter- oder E-Mail-Aktionen. `WindowsUpdateFull.ps1` benötigt dafür bereits ein installiertes, kompatibles `PSWindowsUpdate`; fehlendes Modul oder NuGet wird im Preview nicht installiert. `Update-HyperVHost.ps1` verwendet weiterhin nur WUA-COM.
-- **Modulversionen:** `2.2.1.5` bleibt der **Testkandidat** und wird als einzige Version automatisch aus der Gallery installiert, wenn keine Version vorhanden ist. Ist `2.2.1.5` vorhanden, wird diese Version bevorzugt. Bei einer anderen installierten Version – auch einer höheren – erfolgt kein automatisches Update; Version und Pfad werden als Warnung protokolliert. Cmdlets, Parameter und Update-Objekte werden vor der Installation auf Kompatibilität geprüft. `latest` und automatische Modulupdates werden nicht verwendet.
-- **Streng-Modus und Pilot:** `-RequireExactPSWindowsUpdate` erzwingt optional weiter ausschließlich `2.2.1.5` und wird über Neustarts im State und Resume-Task erhalten. Andernfalls bricht das Skript nur bei tatsächlicher Inkompatibilität vor der Installation ab. Vor dem produktiven Rollout sind die Modulausführung, jede abweichende Modulversion und die Kategorie-/Titelzuordnung auf repräsentativen Systemen zu pilotieren.
+- **`-PreviewOnly`:** Suche und Protokollierung der `ALLOW`-/`SKIP`-Entscheidungen ohne Installation, Neustart, VM-, Task-, State-, Cleanup-, Adapter- oder E-Mail-Aktionen.
+- **Suchfilter:** Über `-UpdateFilterString` kann der WUA-Suchfilter angepasst werden (Standard: `IsInstalled=0 and IsHidden=0`).
+- **Timeout:** Die Update-Suche und -Installation läuft als Hintergrund-Job mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s), damit ein hängender WUA-Dienst das Skript nicht blockieren kann.
 
 ---
 
@@ -177,7 +183,7 @@ Das Werkzeug prüft: Zugangsdaten → Passwort-Entschlüsselung → DNS-Auflösu
 WindowsServerUpdater/
 ├── .gitignore                      # Lokales Tests-Verzeichnis ausgeschlossen
 ├── Update-HyperVHost.ps1           # Hyper-V-Host-Update (VM-bewusst, Multi-Reboot)
-├── WindowsUpdateFull.ps1           # Zustandsbasiertes Update für physische Maschinen und VMs
+├── WindowsUpdateFull.ps1           # Zustandsbasiertes Update für physische Maschinen und VMs (WUA-COM)
 ├── WindowsUpdateFull_Starter.cmd   # UAC-Startprogramm für WindowsUpdateFull.ps1
 ├── Setup-MailPassword.ps1          # SMTP-Zugangsdaten-Setup (AES-256-verschlüsselt)
 ├── Test-MailVersand.ps1            # SMTP-Diagnosewerkzeug
@@ -199,7 +205,7 @@ This repository contains two independent update scripts and supporting tools:
 | Script | Purpose |
 |--------|---------|
 | **`Update-HyperVHost.ps1`** | Updates a **Hyper-V host**: shuts down running VMs gracefully, installs allowlisted security and quality updates via the WUA COM API, performs multiple reboots as needed, and restarts the VMs afterwards. State is persisted across reboots via a state file and a boot scheduled task. |
-| **`WindowsUpdateFull.ps1`** | **General-purpose** update for physical machines and normal VMs (NuGet when required → allowlisted security and quality updates via PSWindowsUpdate → needs-based reboots/resume → cleanup) with email reporting. VM handling on the Hyper-V host remains with the Hyper-V script. |
+| **`WindowsUpdateFull.ps1`** | **General-purpose** update for physical machines and normal VMs (allowlisted security and quality updates via WUA COM API → needs-based reboots/resume → cleanup) with email reporting. No external PowerShell module required. VM handling on the Hyper-V host remains with the Hyper-V script. |
 | **`Setup-MailPassword.ps1`** | One-time setup: encrypts the SMTP password (AES-256) and restricts file permissions to SYSTEM/Administrators. |
 | **`Test-MailVersand.ps1`** | SMTP diagnostic tool: tests DNS, TCP connectivity, and sends a test email. |
 | **`WindowsUpdateFull_Starter.cmd`** | Launcher for `WindowsUpdateFull.ps1` with automatic UAC elevation. |
@@ -281,8 +287,9 @@ If you need to abort the update process manually:
 
 State-based execution with needs-based reboots:
 
-- **Initial**: Checks the NuGet package provider and installs it only when required; no dedicated reboot is performed for this step.
-- **Updates**: Checks for and installs only allowlisted updates via `PSWindowsUpdate` with a compatibility preflight; a new installation uses exactly `2.2.1.5`. It then evaluates the actual reboot requirement.
+- **Windows Update via WUA COM API**: No external module required. Only allowlisted updates are searched, downloaded, and installed using the native `Microsoft.Update.Session` COM interface. Runs as a background job with configurable timeout (`-UpdateTimeoutSeconds`, default 7200s).
+- **Initial**: Initializes the JSON state; no additional prerequisites (e.g., NuGet or PowerShell modules) are required.
+- **Updates**: Searches for and installs only allowlisted updates via the WUA COM API. It then evaluates the actual reboot requirement (WUA result and system flags).
 - **RebootPending**: Reboots only when a reboot is pending and continues via a scheduled task. Multiple reboot rounds can be limited with `-MaxRestartRounds` (default 3).
 - **Cleanup**: Optionally restarts only the network adapters selected with `-RestartNetworkAdapter`, removes the task and state, and emails the log.
 - **Robustness**: Global mutex, atomically written JSON state under `%ProgramData\WindowsUpdateScript\state.json`, WhatIf, and a safe abort for unreadable or invalid state.
@@ -298,6 +305,8 @@ State-based execution with needs-based reboots:
 4. Run `WindowsUpdateFull_Starter.cmd` as administrator (or directly: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1`)
 5. Wait for the status email
 
+No installation of PowerShell modules (e.g., PSWindowsUpdate) or the NuGet package provider is required – the script uses only the native WUA COM API.
+
 ### Parameters
 
 | Parameter | Default | Description |
@@ -307,8 +316,9 @@ State-based execution with needs-based reboots:
 | `-StateDirectory` | `%ProgramData%\WindowsUpdateScript` | Directory for the JSON state file |
 | `-ResumeTaskName` | `WindowsUpdate-Script` | Name of the scheduled task used to continue after startup |
 | `-StartupDelaySeconds` | `60` | Wait time after startup before resuming (0–600) |
-| `-PreviewOnly` | `$false` | Search and log decisions only; installs neither the module/NuGet nor updates and performs no other actions |
-| `-RequireExactPSWindowsUpdate` | `$false` | Optionally requires exactly `2.2.1.5`; other installed versions then abort before the update search |
+| `-UpdateFilterString` | `'IsInstalled=0 and IsHidden=0'` | WUA search filter for updates |
+| `-UpdateTimeoutSeconds` | `7200` | Timeout for the Windows Update job in seconds (0–43200) |
+| `-PreviewOnly` | `$false` | Search and log decisions only; no installation, reboot, task, state, cleanup, adapter, or email actions |
 | `-WhatIf` | `$false` | Dry run without installations, reboots, task changes, or state changes |
 
 A final network adapter restart is optional and runs only for explicitly named adapters. Example in an administrative PowerShell:
@@ -325,11 +335,13 @@ Without `-RestartNetworkAdapter`, no adapter is restarted. The selection is pass
 
 ## Update Selection and Preview (both scripts)
 
+Both scripts use the same allowlist logic and the native WUA COM API (`Microsoft.Update.Session`) – no external PowerShell modules are required.
+
 - **Allowlist:** Security/critical updates, servicing-stack updates, cumulative quality updates and quality rollups, and .NET updates are allowed. Drivers, previews, feature upgrades, and feature packs are excluded.
 - **Localization and unknown updates:** English and German category names are recognized. The general `Updates` category additionally requires an allowlisted title. Updates without a recognized allowlisted category are skipped with a logged reason.
-- **`-PreviewOnly`:** Searches and logs `ALLOW`/`SKIP` decisions without installation, reboot, VM, task, state, cleanup, adapter, or email actions. `WindowsUpdateFull.ps1` requires an installed, compatible `PSWindowsUpdate` already; preview does not install a missing module or NuGet. `Update-HyperVHost.ps1` continues to use WUA COM only.
-- **Module versions:** `2.2.1.5` remains the **test candidate** and is the only version automatically installed from the Gallery when no version is present. If `2.2.1.5` is available, it is preferred. For any other installed version – including a higher one – no automatic update is performed; the version and path are logged as a warning. Cmdlets, parameters, and update objects are checked for compatibility before installation. `latest` and automatic module updates are never used.
-- **Strict mode and pilot:** `-RequireExactPSWindowsUpdate` optionally continues to require exactly `2.2.1.5` and is preserved across reboots in state and the resume task. Otherwise, the script aborts before installation only for an actual incompatibility. Pilot module execution, every different module version, and the category/title mapping on representative systems before productive rollout.
+- **`-PreviewOnly`:** Searches and logs `ALLOW`/`SKIP` decisions without installation, reboot, VM, task, state, cleanup, adapter, or email actions.
+- **Search filter:** The WUA search filter can be customized via `-UpdateFilterString` (default: `IsInstalled=0 and IsHidden=0`).
+- **Timeout:** Update search and installation run as a background job with a configurable timeout (`-UpdateTimeoutSeconds`, default 7200s) so that a hanging WUA service cannot block the script.
 
 ---
 
@@ -361,7 +373,7 @@ The tool checks: credential files → password decryption → DNS resolution →
 WindowsServerUpdater/
 ├── .gitignore                      # Local Tests directory excluded
 ├── Update-HyperVHost.ps1           # Hyper-V host update (VM-aware, multi-reboot)
-├── WindowsUpdateFull.ps1           # State-based update for physical machines and VMs
+├── WindowsUpdateFull.ps1           # State-based update for physical machines and VMs (WUA COM)
 ├── WindowsUpdateFull_Starter.cmd   # UAC-elevating launcher for WindowsUpdateFull.ps1
 ├── Setup-MailPassword.ps1          # SMTP credential setup (AES-256 encrypted)
 ├── Test-MailVersand.ps1            # SMTP diagnostic tool
