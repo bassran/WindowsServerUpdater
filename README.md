@@ -98,7 +98,7 @@ Wenn du den Update-Prozess manuell abbrechen musst:
 Zustandsbasierte Ausführung mit bedarfsabhängigen Neustarts:
 
 - **Initial**: Prüft den NuGet-Paketprovider und installiert ihn nur bei Bedarf; für diesen Schritt ist kein eigener Neustart vorgesehen.
-- **Updates**: Prüft und installiert ausschließlich freigegebene Updates über das exakt gepinnte `PSWindowsUpdate` `2.2.1.5` und wertet danach den tatsächlichen Neustartbedarf aus.
+- **Updates**: Prüft und installiert ausschließlich freigegebene Updates über `PSWindowsUpdate` mit Kompatibilitätsprüfung; eine Neuinstallation verwendet ausschließlich `2.2.1.5`. Danach wird der tatsächliche Neustartbedarf ausgewertet.
 - **RebootPending**: Startet nur bei ausstehendem Neustart neu und setzt über einen Scheduled Task fort. Mehrere Neustart-Runden sind über `-MaxRestartRounds` begrenzbar (Standard 3).
 - **Cleanup**: Startet optional ausschließlich die über `-RestartNetworkAdapter` ausgewählten Netzwerkadapter neu, entfernt Task und State und versendet das Log per E-Mail.
 - **Robustheit**: Globaler Mutex, atomar geschriebener JSON-State unter `%ProgramData\WindowsUpdateScript\state.json`, WhatIf und sicherer Abbruch bei unlesbarem oder ungültigem State.
@@ -124,6 +124,7 @@ Zustandsbasierte Ausführung mit bedarfsabhängigen Neustarts:
 | `-ResumeTaskName` | `WindowsUpdate-Script` | Name des Scheduled Tasks für die Fortsetzung nach dem Start |
 | `-StartupDelaySeconds` | `60` | Wartezeit nach dem Systemstart vor dem Resume (0–600) |
 | `-PreviewOnly` | `$false` | Nur suchen und Entscheidungen protokollieren; installiert weder Modul/NuGet noch Updates und führt keine weiteren Aktionen aus |
+| `-RequireExactPSWindowsUpdate` | `$false` | Erzwingt optional exakt `2.2.1.5`; andere installierte Versionen brechen dann vor der Update-Suche ab |
 | `-WhatIf` | `$false` | Probelauf ohne Installationen, Neustarts, Task- oder State-Änderungen |
 
 Ein abschließender Netzwerkadapter-Neustart ist optional und wird nur für explizit benannte Adapter ausgeführt. Beispiel in einer administrativen PowerShell:
@@ -142,8 +143,9 @@ Ohne `-RestartNetworkAdapter` wird kein Adapter neu gestartet. Die Auswahl wird 
 
 - **Allowlist:** Freigegeben sind Sicherheits-/kritische Updates, Servicing-Stack-Updates, kumulative Qualitätsupdates und Quality Rollups sowie .NET-Updates. Treiber, Previews sowie Feature-Upgrades und Feature Packs werden ausgeschlossen.
 - **Lokalisierung und unbekannte Updates:** Englische und deutsche Kategorienamen werden berücksichtigt. Bei der allgemeinen Kategorie `Updates` muss zusätzlich der Titel zur Allowlist passen. Updates ohne erkennbare freigegebene Kategorie werden mit Begründung im Log übersprungen.
-- **`-PreviewOnly`:** Suche und Protokollierung der `ALLOW`-/`SKIP`-Entscheidungen ohne Installation, Neustart, VM-, Task-, State-, Cleanup-, Adapter- oder E-Mail-Aktionen. `WindowsUpdateFull.ps1` benötigt dafür bereits das exakte Modul `2.2.1.5`; fehlendes Modul oder NuGet wird im Preview nicht installiert. `Update-HyperVHost.ps1` verwendet weiterhin nur WUA-COM.
-- **Modulbindung:** `2.2.1.5` ist ein **Testkandidat**. Ein normaler Lauf von `WindowsUpdateFull.ps1` installiert genau diese Version aus der Gallery nur, wenn keinerlei Version vorhanden ist. Eine andere installierte Version ohne `2.2.1.5` führt zu einem klaren Abbruch; `latest` und automatische Modulupdates werden nicht verwendet. Vor dem produktiven Rollout sind die Modulausführung und die Kategorie-/Titelzuordnung auf repräsentativen Systemen zu pilotieren.
+- **`-PreviewOnly`:** Suche und Protokollierung der `ALLOW`-/`SKIP`-Entscheidungen ohne Installation, Neustart, VM-, Task-, State-, Cleanup-, Adapter- oder E-Mail-Aktionen. `WindowsUpdateFull.ps1` benötigt dafür bereits ein installiertes, kompatibles `PSWindowsUpdate`; fehlendes Modul oder NuGet wird im Preview nicht installiert. `Update-HyperVHost.ps1` verwendet weiterhin nur WUA-COM.
+- **Modulversionen:** `2.2.1.5` bleibt der **Testkandidat** und wird als einzige Version automatisch aus der Gallery installiert, wenn keine Version vorhanden ist. Ist `2.2.1.5` vorhanden, wird diese Version bevorzugt. Bei einer anderen installierten Version – auch einer höheren – erfolgt kein automatisches Update; Version und Pfad werden als Warnung protokolliert. Cmdlets, Parameter und Update-Objekte werden vor der Installation auf Kompatibilität geprüft. `latest` und automatische Modulupdates werden nicht verwendet.
+- **Streng-Modus und Pilot:** `-RequireExactPSWindowsUpdate` erzwingt optional weiter ausschließlich `2.2.1.5` und wird über Neustarts im State und Resume-Task erhalten. Andernfalls bricht das Skript nur bei tatsächlicher Inkompatibilität vor der Installation ab. Vor dem produktiven Rollout sind die Modulausführung, jede abweichende Modulversion und die Kategorie-/Titelzuordnung auf repräsentativen Systemen zu pilotieren.
 
 ---
 
@@ -280,7 +282,7 @@ If you need to abort the update process manually:
 State-based execution with needs-based reboots:
 
 - **Initial**: Checks the NuGet package provider and installs it only when required; no dedicated reboot is performed for this step.
-- **Updates**: Checks for and installs only allowlisted updates via the exactly pinned `PSWindowsUpdate` `2.2.1.5`, then evaluates the actual reboot requirement.
+- **Updates**: Checks for and installs only allowlisted updates via `PSWindowsUpdate` with a compatibility preflight; a new installation uses exactly `2.2.1.5`. It then evaluates the actual reboot requirement.
 - **RebootPending**: Reboots only when a reboot is pending and continues via a scheduled task. Multiple reboot rounds can be limited with `-MaxRestartRounds` (default 3).
 - **Cleanup**: Optionally restarts only the network adapters selected with `-RestartNetworkAdapter`, removes the task and state, and emails the log.
 - **Robustness**: Global mutex, atomically written JSON state under `%ProgramData\WindowsUpdateScript\state.json`, WhatIf, and a safe abort for unreadable or invalid state.
@@ -306,6 +308,7 @@ State-based execution with needs-based reboots:
 | `-ResumeTaskName` | `WindowsUpdate-Script` | Name of the scheduled task used to continue after startup |
 | `-StartupDelaySeconds` | `60` | Wait time after startup before resuming (0–600) |
 | `-PreviewOnly` | `$false` | Search and log decisions only; installs neither the module/NuGet nor updates and performs no other actions |
+| `-RequireExactPSWindowsUpdate` | `$false` | Optionally requires exactly `2.2.1.5`; other installed versions then abort before the update search |
 | `-WhatIf` | `$false` | Dry run without installations, reboots, task changes, or state changes |
 
 A final network adapter restart is optional and runs only for explicitly named adapters. Example in an administrative PowerShell:
@@ -324,8 +327,9 @@ Without `-RestartNetworkAdapter`, no adapter is restarted. The selection is pass
 
 - **Allowlist:** Security/critical updates, servicing-stack updates, cumulative quality updates and quality rollups, and .NET updates are allowed. Drivers, previews, feature upgrades, and feature packs are excluded.
 - **Localization and unknown updates:** English and German category names are recognized. The general `Updates` category additionally requires an allowlisted title. Updates without a recognized allowlisted category are skipped with a logged reason.
-- **`-PreviewOnly`:** Searches and logs `ALLOW`/`SKIP` decisions without installation, reboot, VM, task, state, cleanup, adapter, or email actions. `WindowsUpdateFull.ps1` requires the exact `2.2.1.5` module to be present already; preview does not install a missing module or NuGet. `Update-HyperVHost.ps1` continues to use WUA COM only.
-- **Module pinning:** `2.2.1.5` is a **test candidate**. A normal `WindowsUpdateFull.ps1` run installs exactly this version from the Gallery only when no version is present. A different installed version without `2.2.1.5` causes a clear abort; `latest` and automatic module updates are never used. Pilot module execution and the category/title mapping on representative systems before productive rollout.
+- **`-PreviewOnly`:** Searches and logs `ALLOW`/`SKIP` decisions without installation, reboot, VM, task, state, cleanup, adapter, or email actions. `WindowsUpdateFull.ps1` requires an installed, compatible `PSWindowsUpdate` already; preview does not install a missing module or NuGet. `Update-HyperVHost.ps1` continues to use WUA COM only.
+- **Module versions:** `2.2.1.5` remains the **test candidate** and is the only version automatically installed from the Gallery when no version is present. If `2.2.1.5` is available, it is preferred. For any other installed version – including a higher one – no automatic update is performed; the version and path are logged as a warning. Cmdlets, parameters, and update objects are checked for compatibility before installation. `latest` and automatic module updates are never used.
+- **Strict mode and pilot:** `-RequireExactPSWindowsUpdate` optionally continues to require exactly `2.2.1.5` and is preserved across reboots in state and the resume task. Otherwise, the script aborts before installation only for an actual incompatibility. Pilot module execution, every different module version, and the category/title mapping on representative systems before productive rollout.
 
 ---
 

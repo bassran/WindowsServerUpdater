@@ -24,7 +24,9 @@ param(
     [ValidateRange(0, 600)]
     [int]$StartupDelaySeconds = 60,
 
-    [switch]$PreviewOnly
+    [switch]$PreviewOnly,
+
+    [switch]$RequireExactPSWindowsUpdate
 )
 
 Set-StrictMode -Version Latest
@@ -434,6 +436,7 @@ function New-UpdateState {
         LogFile = $logFile
         LastNote = ''
         RestartNetworkAdapter = @($RestartNetworkAdapter)
+        RequireExactPSWindowsUpdate = [bool]$RequireExactPSWindowsUpdate
     }
 }
 
@@ -454,6 +457,11 @@ function Get-ResumeTaskArguments {
             $adapterArgument = Get-RestartNetworkAdapterArgument -AdapterName $adapterNames
             if (-not [string]::IsNullOrWhiteSpace($adapterArgument)) {
                 $parts += $adapterArgument
+            }
+        }
+        elseif ($Parameters[$key] -is [bool]) {
+            if ($Parameters[$key]) {
+                $parts += ('-{0}' -f $key)
             }
         }
         else {
@@ -592,6 +600,7 @@ function Register-UpdateResume {
         RestartNetworkAdapter = @($script:State.RestartNetworkAdapter)
         ResumeTaskName = $ResumeTaskName
         StartupDelaySeconds = $StartupDelaySeconds
+        RequireExactPSWindowsUpdate = [bool]$RequireExactPSWindowsUpdate
     }
     $taskReady = Add-ResumeTask -TaskName $ResumeTaskName -ScriptPath $scriptPath -Parameters $resumeParameters
     if (-not $taskReady) {
@@ -599,37 +608,125 @@ function Register-UpdateResume {
     }
 }
 
-function Import-RequiredPSWindowsUpdate {
+function Test-PSWindowsUpdateCommandCompatibility {
+    $requiredParameters = @{
+        'Get-WindowsUpdate' = @('IgnoreReboot')
+        'Install-WindowsUpdate' = @('Criteria', 'AcceptAll', 'IgnoreReboot', 'AutoReboot')
+    }
+    $missing = @()
+
+    foreach ($commandName in $requiredParameters.Keys) {
+        try {
+            $command = Get-Command -Name $commandName -ErrorAction Stop
+        }
+        catch {
+            $missing += "$commandName (command)"
+            continue
+        }
+
+        if ($command.CommandType -eq 'Alias') {
+            $command = $command.ResolvedCommand
+        }
+        foreach ($parameterName in $requiredParameters[$commandName]) {
+            if ($null -eq $command -or -not $command.Parameters.ContainsKey($parameterName)) {
+                $missing += "$commandName`:-$parameterName"
+            }
+        }
+    }
+
+    if ($missing.Count -gt 0) {
+        throw "PSWindowsUpdate compatibility check failed. Missing: $($missing -join ', '). No updates will be installed."
+    }
+    return $true
+}
+
+function Test-UpdateObjectCompatibility {
+    param($Update)
+
+    $missing = @()
+    if ($null -eq $Update) {
+        throw 'PSWindowsUpdate returned no update object for the compatibility check.'
+    }
+
+    foreach ($propertyName in @('Title', 'Categories', 'Identity', 'KBArticleIDs', 'IsBeta')) {
+        if ($null -eq $Update.PSObject.Properties[$propertyName]) {
+            $missing += $propertyName
+        }
+    }
+
+    $identity = Get-UpdatePropertyValue -InputObject $Update -Name 'Identity'
+    if ($null -eq $identity) {
+        if ($missing -notcontains 'Identity') {
+            $missing += 'Identity'
+        }
+    }
+    else {
+        foreach ($propertyName in @('UpdateID', 'RevisionNumber')) {
+            if ($null -eq $identity.PSObject.Properties[$propertyName]) {
+                $missing += "Identity.$propertyName"
+            }
+        }
+    }
+
+    if ($missing.Count -gt 0) {
+        throw "PSWindowsUpdate returned an incompatible update object. Missing: $($missing -join ', '). No updates will be installed."
+    }
+    return $true
+}
+
+function Import-PSWindowsUpdate {
     [CmdletBinding()]
-    param([switch]$AllowInstall)
+    param(
+        [switch]$AllowInstall,
+        [switch]$RequireExact
+    )
 
-    $requiredVersion = [version]'2.2.1.5'
+    $preferredVersion = [version]'2.2.1.5'
     $availableModules = @(Get-Module -ListAvailable -Name PSWindowsUpdate -ErrorAction Stop)
-    $requiredModules = @($availableModules | Where-Object { $_.Version -eq $requiredVersion } | Select-Object -First 1)
+    $selectedModules = @($availableModules | Where-Object { $_.Version -eq $preferredVersion } | Select-Object -First 1)
 
-    if ($requiredModules.Count -eq 0 -and $AllowInstall -and $availableModules.Count -eq 0) {
+    if ($selectedModules.Count -eq 0 -and $AllowInstall -and $availableModules.Count -eq 0) {
         Write-Log 'PSWindowsUpdate not found - installing exact version 2.2.1.5...'
         Install-Module -Name PSWindowsUpdate -RequiredVersion '2.2.1.5' -Force -Scope AllUsers -ErrorAction Stop | Out-Null
         $availableModules = @(Get-Module -ListAvailable -Name PSWindowsUpdate -ErrorAction Stop)
-        $requiredModules = @($availableModules | Where-Object { $_.Version -eq $requiredVersion } | Select-Object -First 1)
+        $selectedModules = @($availableModules | Where-Object { $_.Version -eq $preferredVersion } | Select-Object -First 1)
     }
 
-    if ($requiredModules.Count -eq 0) {
+    if ($selectedModules.Count -eq 0 -and $availableModules.Count -gt 0 -and -not $RequireExact) {
+        $selectedModules = @($availableModules | Sort-Object -Property Version -Descending | Select-Object -First 1)
+        $selectedVersion = [version]$selectedModules[0].Version
+        $modulePath = [string]$selectedModules[0].Path
+        Write-Log "PSWindowsUpdate $selectedVersion detected instead of preferred version 2.2.1.5 at '$modulePath'. No module update will be installed; checking compatibility..." 'WARN'
+    }
+
+    if ($selectedModules.Count -eq 0) {
         $versions = @($availableModules | ForEach-Object { $_.Version.ToString() }) -join ', '
         if ([string]::IsNullOrWhiteSpace($versions)) {
             $versions = 'none'
         }
-        throw "PSWindowsUpdate 2.2.1.5 is required. Found: $versions. No other version is imported or updated automatically."
+        if ($RequireExact) {
+            throw "PSWindowsUpdate 2.2.1.5 is required in strict mode. Found: $versions."
+        }
+        if (-not $AllowInstall) {
+            throw "PSWindowsUpdate is not available. Found: $versions. Preview mode does not install a module."
+        }
+        throw "PSWindowsUpdate 2.2.1.5 is not available after the installation attempt. Found: $versions."
     }
 
-    Import-Module -Name PSWindowsUpdate -RequiredVersion $requiredVersion -Force -ErrorAction Stop
+    $selectedVersion = [version]$selectedModules[0].Version
+    Import-Module -Name PSWindowsUpdate -RequiredVersion $selectedVersion -Force -ErrorAction Stop
+    $null = Test-PSWindowsUpdateCommandCompatibility
+    Write-Log "PSWindowsUpdate $selectedVersion loaded; command compatibility check passed."
 }
 
 function Invoke-UpdatePreview {
     try {
         Write-Log 'Preview only: searching for updates without installing them.'
-        Import-RequiredPSWindowsUpdate
+        Import-PSWindowsUpdate -RequireExact:$RequireExactPSWindowsUpdate
         $updates = @(Get-WindowsUpdate -IgnoreReboot)
+        if ($updates.Count -gt 0) {
+            $null = Test-UpdateObjectCompatibility -Update $updates[0]
+        }
         $decisions = @($updates | ForEach-Object { Get-UpdatePolicyDecision -Update $_ })
         foreach ($decision in $decisions) {
             Write-UpdatePolicyDecision -Decision $decision
@@ -657,13 +754,15 @@ function Invoke-Updates {
     }
 
     try {
-        Write-Log 'Checking for the required PSWindowsUpdate version...'
-        Import-RequiredPSWindowsUpdate -AllowInstall
-        Write-Log 'PSWindowsUpdate 2.2.1.5 module loaded.'
+        Write-Log 'Checking PSWindowsUpdate availability and compatibility...'
+        Import-PSWindowsUpdate -AllowInstall -RequireExact:$RequireExactPSWindowsUpdate
 
         $ConfirmPreference = 'None'
         Write-Log 'Searching for available Windows updates...'
         $updates = @(Get-WindowsUpdate -IgnoreReboot)
+        if ($updates.Count -gt 0) {
+            $null = Test-UpdateObjectCompatibility -Update $updates[0]
+        }
         $decisions = @($updates | ForEach-Object { Get-UpdatePolicyDecision -Update $_ })
         $criteriaParts = @()
         foreach ($decision in $decisions) {
@@ -857,6 +956,10 @@ elseif (Test-Path -LiteralPath $legacyStepFile) {
         Write-Log "Legacy-Schrittmarker konnte nicht migriert werden ($_): Abschluss aus Sicherheitsgruenden." 'ERROR'
         exit 2
     }
+}
+
+if ($null -ne $script:State -and $null -ne $script:State.PSObject.Properties['RequireExactPSWindowsUpdate']) {
+    $RequireExactPSWindowsUpdate = [bool]$script:State.RequireExactPSWindowsUpdate
 }
 
 $exitCode = 0
