@@ -6,7 +6,7 @@
 .DESCRIPTION
     Ablauf:
       1. Sichert die Liste laufender VMs (Zustandsdatei unter %ProgramData%\HyperVHostUpdate).
-      2. Fahrt alle laufenden VMs kontrolliert herunter (Gast-Shutdown per Stop-VM, nach Timeout hart per -TurnOff).
+      2. Fahrt alle laufenden VMs kontrolliert herunter (Gast-Shutdown per Stop-VM; hartes Abschalten nur mit -AllowForceVmShutdown).
       3. Installiert alle verfuegbaren Windows-Updates (Windows Update API, als Job mit Timeout).
       4. Falls ein Neustart noetig ist: legt einen Boot-Scheduled-Task an, der dieses
          Skript nach dem Start erneut ausfuehrt (Resume ueber Zustandsdatei) und startet den Host neu.
@@ -52,8 +52,8 @@
         vereinigt, statt die Liste mit einer leeren Running-Liste zu ueberschreiben.
       - Test-RebootPending prueft zusaetzlich WindowsUpdate\Auto Update\RebootRequired,
         PendingFileRenameOperations, PackagesPending und ausstehende Computername-Aenderungen.
-      - Resume-Pfad: Startup-Delay (-StartupDelaySeconds, Default 60) und Netzwerkadapter-
-        Check nach dem Boot, damit WUA und Netzwerk bereit sind.
+      - Resume-Pfad: Startup-Delay (-StartupDelaySeconds, Default 60) nach dem Boot,
+        damit WUA und Netzwerk bereit sind.
       - Invoke-WindowsUpdate laeuft als PowerShell-Job mit Timeout (-UpdateTimeoutSeconds,
         Default 7200), damit ein haengender WUA-Dienst das Skript nicht blockiert.
         COM-Objekte werden im Job final freigegeben (ReleaseComObject).
@@ -74,7 +74,9 @@ param(
     [int]$MaxRestartRounds = 3,
 
     [ValidateRange(30, 1800)]
-    [int]$VmShutdownTimeoutSeconds = 120,
+    [int]$VmShutdownTimeoutSeconds = 600,
+
+    [switch]$AllowForceVmShutdown,
 
     [string]$UpdateFilterString = 'IsInstalled=0 and IsHidden=0',
 
@@ -358,7 +360,11 @@ function Get-SavedVmNames {
 
 function Invoke-VmShutdown {
     [CmdletBinding(SupportsShouldProcess)]
-    param([int]$TimeoutSeconds)
+    param(
+        [int]$TimeoutSeconds,
+        [switch]$AllowForceVmShutdown,
+        [hashtable]$EmailConfig
+    )
 
     $running = @(Get-VM | Where-Object { $_.State -eq 'Running' } | Select-Object -ExpandProperty Name)
     if ($running.Count -eq 0) {
@@ -368,44 +374,65 @@ function Invoke-VmShutdown {
     Write-Log ("Laufende VMs: {0}" -f ($running -join ', '))
 
     foreach ($name in $running) {
-        if (-not $PSCmdlet.ShouldProcess($name, 'VM kontrolliert stoppen (Gast-Shutdown, nach Timeout hart)')) {
+        $operation = 'VM kontrolliert stoppen (Gast-Shutdown)'
+        if ($AllowForceVmShutdown) {
+            $operation += '; bei Timeout oder Fehler hart abschalten'
+        }
+        if (-not $PSCmdlet.ShouldProcess($name, $operation)) {
             Write-Log "WhatIf: VM $name NICHT gestoppt."
             continue
         }
+
         $job = $null
+        $shutdownSucceeded = $false
+        $shutdownReason = ''
         try {
-            # Kontrollierter Gast-Shutdown als Job, damit das Timeout gesteuert werden kann.
-            # Stop-VM kennt keinen -TimeToForceStop-Parameter.
             $job = Stop-VM -Name $name -AsJob -ErrorAction Stop
             $done = Wait-Job -Job $job -Timeout $TimeoutSeconds
-            if (-not $done) {
-                # Timeout: Job zuerst stoppen, damit er nicht parallel zum
-                # harten Abschalten noch auf die VM zugreift (Race-Condition).
-                Stop-Job -Job $job -ErrorAction SilentlyContinue
-                Write-Log -Level Warning "Timeout beim Stoppen von $name - zwinge Abschaltung."
-                Stop-VM -Name $name -TurnOff -Force -ErrorAction Stop -Confirm:$false
-                Write-Log "VM $name wurde hart gestoppt."
-            } elseif ($job.State -eq 'Completed') {
-                Write-Log "VM $name wurde elegant gestoppt."
-            } else {
-                # Job wurde beendet, aber nicht erfolgreich (z.B. Failed).
-                Write-Log -Level Warning "Stoppen von $name fehlgeschlagen (Job-Status: $($job.State)) - zwinge Abschaltung."
-                Stop-VM -Name $name -TurnOff -Force -ErrorAction Stop -Confirm:$false
-                Write-Log "VM $name wurde hart gestoppt."
+            if ($done -and $job.State -eq 'Completed') {
+                $shutdownSucceeded = $true
             }
-        } catch {
-            Write-Log -Level Warning "Elegantes Stoppen von $name fehlgeschlagen ($_) - zwinge Abschaltung."
-            if ($PSCmdlet.ShouldProcess($name, 'VM hart stoppen')) {
-                Stop-VM -Name $name -TurnOff -Force -ErrorAction Stop -Confirm:$false
-                Write-Log "VM $name wurde hart gestoppt."
-            } else {
-                Write-Log "WhatIf: VM $name NICHT hart gestoppt."
+            elseif (-not $done) {
+                $shutdownReason = "Timeout beim Stoppen von $name nach $TimeoutSeconds Sekunden"
             }
-        } finally {
-            if ($job) {
-                Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            else {
+                $shutdownReason = "Stoppen von $name fehlgeschlagen (Job-Status: $($job.State))"
             }
         }
+        catch {
+            $shutdownReason = "Elegantes Stoppen von $name fehlgeschlagen ($_)"
+        }
+
+        if ($null -ne $job) {
+            if (-not $shutdownSucceeded) {
+                Stop-Job -Job $job -ErrorAction SilentlyContinue
+            }
+            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+        }
+
+        if ($shutdownSucceeded) {
+            Write-Log "VM $name wurde elegant gestoppt."
+            continue
+        }
+
+        if ($AllowForceVmShutdown) {
+            Write-Log -Level Warning "$shutdownReason - erzwinge Abschaltung."
+            if (-not $PSCmdlet.ShouldProcess($name, 'VM hart stoppen')) {
+                throw "Erzwungenes Abschalten von $name wurde nicht bestaetigt."
+            }
+            if ($null -ne $EmailConfig -and $EmailConfig.SendEmail) {
+                Send-LogByMail -LogFilePath $script:LogFile `
+                    -Subject "WARNING $env:COMPUTERNAME Hyper-V Update (VM $name wird hart abgeschaltet)" `
+                    -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
+                    -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
+            }
+            Stop-VM -Name $name -TurnOff -Force -ErrorAction Stop -Confirm:$false
+            Write-Log "VM $name wurde hart gestoppt."
+            continue
+        }
+
+        Write-Log -Level Error "$shutdownReason - Update-Prozess wird abgebrochen."
+        throw "$shutdownReason. Erzwungenes Abschalten ist deaktiviert; Update-Prozess abgebrochen."
     }
 }
 
@@ -666,6 +693,7 @@ function Invoke-Initial {
         Phase      = 'Init'
         Round      = 0
         MaxRounds  = $MaxRestartRounds
+        AllowForceVmShutdown = [bool]$AllowForceVmShutdown
         VMs        = @($allVms)
         ScriptPath = $scriptFilePath
         StartTime  = (Get-Date).ToUniversalTime().ToString('o')
@@ -690,7 +718,29 @@ function Invoke-Initial {
     }
 
     Write-UpdateState $state
-    Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds
+    $shutdownEmailConfig = @{
+        SendEmail  = [bool]$SendEmail
+        SmtpServer = $SmtpServer
+        SmtpPort   = $SmtpPort
+        SmtpFrom   = $SmtpFrom
+        SmtpTo     = $SmtpTo
+        SmtpUser   = $SmtpUser
+    }
+    try {
+        Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds -AllowForceVmShutdown:$AllowForceVmShutdown -EmailConfig $shutdownEmailConfig
+    }
+    catch {
+        Write-Log -Level Error "VM-Shutdown nicht abgeschlossen: $_"
+        Invoke-VmRestore -VmNames $allVms
+        Remove-ResumeTask -TaskName $ResumeTaskName
+        Remove-UpdateState
+        if ($SendEmail) {
+            Send-LogByMail -LogFilePath $script:LogFile `
+                -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown fehlgeschlagen)" `
+                -SmtpServer $SmtpServer -SmtpPort $SmtpPort -SmtpFrom $SmtpFrom -SmtpTo $SmtpTo -SmtpUser $SmtpUser
+        }
+        exit 1
+    }
 
     $rebootNeeded = $false
     try {
@@ -778,6 +828,10 @@ function Invoke-Resume {
     $round    = [int]$state.Round + 1
     $savedVms = @(Get-SavedVmNames $state)
     $emailCfg = Get-EffectiveEmailConfig -State $state
+    $allowForceVmShutdown = [bool]$AllowForceVmShutdown
+    if ($null -ne $state.PSObject.Properties['AllowForceVmShutdown']) {
+        $allowForceVmShutdown = [bool]$state.AllowForceVmShutdown
+    }
 
     # Fix (Review-Runde 2): WhatIf-Schutz wie in Invoke-Initial - vorher lief der
     # Resume-Pfad bei -WhatIf ungebremst weiter (Updates wurden installiert).
@@ -804,20 +858,10 @@ function Invoke-Resume {
     }
 
     # Nach Boot: Warten, bis WUA-Dienst und Netzwerk bereit sind, sonst schlaegt
-    # die Update-Suche fehl. Netzwerkadapter, die nicht 'Up' sind, neu starten.
+    # die Update-Suche fehl.
     if ($StartupDelaySeconds -gt 0) {
         Write-Log "Warte $StartupDelaySeconds Sekunden nach Systemstart (WUA/Netzwerk-Bereitschaft) ..."
         Start-Sleep -Seconds $StartupDelaySeconds
-    }
-    try {
-        $downAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Up' })
-        if ($downAdapters.Count -gt 0) {
-            Write-Log ("Netzwerkadapter nicht bereit ({0}) - Restart." -f ($downAdapters.Name -join ', '))
-            $downAdapters | Restart-NetAdapter -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 10
-        }
-    } catch {
-        Write-Log -Level Verbose "Netzwerkadapter-Pruefung nicht moeglich: $_"
     }
 
     $state.Round    = $round
@@ -825,30 +869,48 @@ function Invoke-Resume {
     Write-UpdateState $state
     Write-Log ("Wiederaufnahme nach Neustart - Runde {0} von {1}." -f $round, $state.MaxRounds)
 
+    $restartRequired = $false
     if (Test-RebootPending) {
         Write-Log 'Neustart weiterhin erforderlich (Reboot-Pending-Flag) - Host wird erneut neu gestartet.'
-        Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds
-        Invoke-HostRestart
-        exit 0
+        $restartRequired = $true
     }
-
-    $rebootNeeded = $false
-    try {
-        $rebootNeeded = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
-    } catch {
-        Write-Log -Level Error "Windows Update in Runde $round fehlgeschlagen: $_"
-        Invoke-VmRestore -VmNames $savedVms
-        if ($emailCfg.SendEmail) {
-            Send-LogByMail -LogFilePath $script:LogFile `
-                -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Update in Runde $round fehlgeschlagen)" `
-                -SmtpServer $emailCfg.SmtpServer -SmtpPort $emailCfg.SmtpPort -SmtpFrom $emailCfg.SmtpFrom -SmtpTo $emailCfg.SmtpTo -SmtpUser $emailCfg.SmtpUser
+    else {
+        $rebootNeeded = $false
+        try {
+            $rebootNeeded = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
+        } catch {
+            Write-Log -Level Error "Windows Update in Runde $round fehlgeschlagen: $_"
+            Invoke-VmRestore -VmNames $savedVms
+            if ($emailCfg.SendEmail) {
+                Send-LogByMail -LogFilePath $script:LogFile `
+                    -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Update in Runde $round fehlgeschlagen)" `
+                    -SmtpServer $emailCfg.SmtpServer -SmtpPort $emailCfg.SmtpPort -SmtpFrom $emailCfg.SmtpFrom -SmtpTo $emailCfg.SmtpTo -SmtpUser $emailCfg.SmtpUser
+            }
+            exit 1
         }
-        exit 1
+
+        if ($rebootNeeded) {
+            Write-Log 'Weitere Updates installiert - Neustart erforderlich.'
+            $restartRequired = $true
+        }
     }
 
-    if ($rebootNeeded) {
-        Write-Log 'Weitere Updates installiert - Neustart erforderlich.'
-        Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds
+    if ($restartRequired) {
+        try {
+            Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds -AllowForceVmShutdown:$allowForceVmShutdown -EmailConfig $emailCfg
+        }
+        catch {
+            Write-Log -Level Error "VM-Shutdown in Runde $round fehlgeschlagen: $_"
+            Invoke-VmRestore -VmNames $savedVms
+            Remove-ResumeTask -TaskName $ResumeTaskName
+            Remove-UpdateState
+            if ($emailCfg.SendEmail) {
+                Send-LogByMail -LogFilePath $script:LogFile `
+                    -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown in Runde $round fehlgeschlagen)" `
+                    -SmtpServer $emailCfg.SmtpServer -SmtpPort $emailCfg.SmtpPort -SmtpFrom $emailCfg.SmtpFrom -SmtpTo $emailCfg.SmtpTo -SmtpUser $emailCfg.SmtpUser
+            }
+            exit 1
+        }
         Invoke-HostRestart
         exit 0
     }

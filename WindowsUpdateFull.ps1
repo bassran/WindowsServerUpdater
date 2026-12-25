@@ -8,6 +8,11 @@
 # .REVISION: 02/24/2026
 # ======================================================================================================
 
+[CmdletBinding()]
+param(
+    [string[]]$RestartNetworkAdapter = @()
+)
+
 $ErrorActionPreference = 'Stop'
 
 $scriptPath = $MyInvocation.MyCommand.Path
@@ -40,6 +45,44 @@ function Write-Log {
     $entry = "[$timestamp] [$Level] $Message"
     Write-Host $entry
     Add-Content -Path $logFile -Value $entry -Encoding UTF8
+}
+
+function Get-RestartNetworkAdapterArgument {
+    param([string[]]$AdapterName)
+
+    if (@($AdapterName).Count -eq 0) {
+        return ''
+    }
+
+    $escapedAdapters = @($AdapterName | ForEach-Object {
+        '"' + ($_ -replace '"', '\"') + '"'
+    })
+    return '-RestartNetworkAdapter ' + ($escapedAdapters -join ',')
+}
+
+function Restart-SelectedNetworkAdapter {
+    param([string[]]$AdapterName)
+
+    foreach ($name in @($AdapterName)) {
+        if ([string]::IsNullOrWhiteSpace($name)) {
+            continue
+        }
+
+        try {
+            $adapter = @(Get-NetAdapter -ErrorAction Stop | Where-Object { $_.Name -eq $name })
+            if ($adapter.Count -eq 0) {
+                Write-Log "Network adapter not found: $name" "WARN"
+                continue
+            }
+
+            Write-Log "Restarting network adapter '$name'..."
+            $adapter | Restart-NetAdapter -ErrorAction Stop
+            Write-Log "Network adapter '$name' restarted."
+        }
+        catch {
+            Write-Log ("Warning restarting network adapter '" + $name + "': " + $_) "WARN"
+        }
+    }
 }
 
 # ==============================================================================
@@ -152,7 +195,12 @@ switch ($step) {
             Write-Log "Step marker set to 2."
 
             Write-Log "Creating scheduled task '$taskName'..."
-            $action    = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ("-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"" + $scriptPath + "`"")
+            $taskArguments = "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"" + $scriptPath + "`""
+            $adapterArgument = Get-RestartNetworkAdapterArgument -AdapterName $RestartNetworkAdapter
+            if (-not [string]::IsNullOrWhiteSpace($adapterArgument)) {
+                $taskArguments += " " + $adapterArgument
+            }
+            $action    = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $taskArguments
             $trigger   = New-ScheduledTaskTrigger -AtStartup
             $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -RunLevel Highest -LogonType ServiceAccount
             $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -171,18 +219,7 @@ switch ($step) {
     }
 
     "2" {
-        Write-Log "STEP 2: Restart network adapters and install Windows updates..."
-
-        try {
-            Write-Log "Warte 60 Sekunden und starte alle Netzwerkadapter neu..."
-            Start-Sleep -Seconds 60
-            Get-NetAdapter | Restart-NetAdapter -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 5
-            Write-Log "Netzwerkadapter neugestartet."
-        }
-        catch {
-            Write-Log ("Warning restarting network adapters: " + $_) "WARN"
-        }
+        Write-Log "STEP 2: Install Windows updates..."
 
         try {
             Write-Log "Checking PSWindowsUpdate module..."
@@ -235,15 +272,14 @@ switch ($step) {
     "3" {
         Write-Log "STEP 3: Cleaning up after updates..."
 
-        try {
-            Write-Log "Warte 60 Sekunden und starte alle Netzwerkadapter neu..."
+        if (@($RestartNetworkAdapter).Count -gt 0) {
+            Write-Log "Warte 60 Sekunden vor dem konfigurierten Netzwerkadapter-Neustart..."
             Start-Sleep -Seconds 60
-            Get-NetAdapter | Restart-NetAdapter -ErrorAction SilentlyContinue
+            Restart-SelectedNetworkAdapter -AdapterName $RestartNetworkAdapter
             Start-Sleep -Seconds 5
-            Write-Log "Netzwerkadapter neugestartet."
         }
-        catch {
-            Write-Log ("Warning restarting network adapters: " + $_) "WARN"
+        else {
+            Write-Log "Kein Netzwerkadapter-Neustart konfiguriert."
         }
 
         Remove-Item $stepFile -Force -ErrorAction SilentlyContinue
