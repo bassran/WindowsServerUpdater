@@ -22,7 +22,7 @@ This repository contains two independent update scripts and supporting tools:
 
 ### Features
 
-- **Graceful VM shutdown**: Running VMs are shut down via guest OS shutdown with configurable timeout (`-VmShutdownTimeoutSeconds`, default 120s). On timeout, VMs are forcefully turned off.
+- **Graceful VM shutdown**: Running VMs are shut down via guest OS shutdown with configurable timeout (`-VmShutdownTimeoutSeconds`, default 600s). On timeout or shutdown failure, the script aborts by default and restores previously running VMs where possible. VMs are forcefully turned off only when `-AllowForceVmShutdown` is explicitly specified. Before a forced shutdown, a warning is logged and, if email notification is enabled, sent by email.
 - **Windows Update via WUA COM API**: No external module required. Updates are searched, downloaded, and installed using the native `Microsoft.Update.Session` COM interface. Runs as a background job with configurable timeout (`-UpdateTimeoutSeconds`, default 7200s).
 - **Multi-reboot support**: If updates require multiple reboots (e.g., CBS/servicing stack updates), the script automatically continues after each reboot via a boot scheduled task. Configurable maximum rounds (`-MaxRestartRounds`, default 3).
 - **Comprehensive reboot detection**: Checks CBS (`RebootPending`, `PackagesPending`), Windows Update (`RebootRequired`), `PendingFileRenameOperations`, and pending computer name changes.
@@ -54,7 +54,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-HyperVHost.ps1 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `-MaxRestartRounds` | `3` | Maximum number of reboot cycles (1–10) |
-| `-VmShutdownTimeoutSeconds` | `120` | Graceful VM shutdown timeout in seconds (30–1800) |
+| `-VmShutdownTimeoutSeconds` | `600` | Graceful VM shutdown timeout in seconds (30–1800) |
+| `-AllowForceVmShutdown` | `$false` | Allows forceful shutdown after timeout or shutdown failure; without this switch, the script aborts |
 | `-UpdateFilterString` | `'IsInstalled=0 and IsHidden=0'` | WUA search filter for updates |
 | `-StateDirectory` | `%ProgramData%\HyperVHostUpdate` | Directory for the state file |
 | `-ResumeTaskName` | `HyperVHostUpdateResume` | Name of the boot scheduled task |
@@ -89,8 +90,8 @@ If you need to abort the update process manually:
 Three-stage execution separated by system restarts:
 
 - **Step 1**: Installs the NuGet package provider (required for PSWindowsUpdate), then creates a scheduled task for automatic continuation after reboot
-- **Step 2**: Restarts network adapters, checks for Windows updates, and installs them via the `PSWindowsUpdate` module
-- **Step 3**: Final network adapter restart, cleanup, removal of scheduled task, and email log delivery
+- **Step 2**: Checks for Windows updates and installs them via the `PSWindowsUpdate` module without restarting network adapters
+- **Step 3**: Optionally restarts only the network adapters selected with `-RestartNetworkAdapter`, performs cleanup, removes the scheduled task, and emails the log
 
 > **Note**: This script does **not** handle Hyper-V VMs. For Hyper-V hosts, use `Update-HyperVHost.ps1` instead.
 
@@ -101,6 +102,14 @@ Three-stage execution separated by system restarts:
 3. Edit the **SMTP configuration** section in `WindowsUpdateFull.ps1` (server, port, sender, recipient)
 4. Run `WindowsUpdateFull_Starter.cmd` as administrator (or directly: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1`)
 5. Wait for the status email
+
+A final network adapter restart is optional and runs only for explicitly named adapters. Example in an administrative PowerShell:
+
+```powershell
+.\WindowsUpdateFull.ps1 -RestartNetworkAdapter @('Ethernet', 'Management')
+```
+
+Without `-RestartNetworkAdapter`, no adapter is restarted. The selection is passed to the scheduled task and preserved across reboots.
 
 ---
 
@@ -126,6 +135,16 @@ The tool checks: credential files → password decryption → DNS resolution →
 
 ---
 
+## Tests
+
+The Pester tests use mocks and do not install updates, reboot the system, or perform VM actions. Run them with Pester 5:
+
+```powershell
+Invoke-Pester -Path ./Tests
+```
+
+---
+
 ## File Overview
 
 ```
@@ -135,6 +154,7 @@ WindowsServerUpdater/
 ├── WindowsUpdateFull_Starter.cmd   # UAC-elevating launcher for WindowsUpdateFull.ps1
 ├── Setup-MailPassword.ps1          # SMTP credential setup (AES-256 encrypted)
 ├── Test-MailVersand.ps1            # SMTP diagnostic tool
+├── Tests/                          # Pester tests for critical safety workflows
 ├── LICENSE
 ├── README.md                       # English documentation
 └── README.de.md                    # Deutsche Dokumentation
