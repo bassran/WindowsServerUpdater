@@ -1,12 +1,12 @@
 #Requires -Version 5.1
 # ======================================================================================================
 #  WindowsUpdateFull.ps1
-# .SYNOPSYS: Performs a complete Windows system update. Prerequisites are checked
-#            and installed, restarts are performed only when required and upon completion
-#            a status email is sent to the specified recipient.
-# .REQUIRES: Windows 10 Version 1809 or higher, Windows Server 2019 or higher, Powershell 5.1 or higher
+# .SYNOPSIS: Performs a state-based Windows system update with resume handling.
+#            Prerequisites are installed only when required, restarts are performed
+#            only when pending, and a status email is sent to the specified recipient.
+# .REQUIRES: Windows 10 Version 1809 or higher, Windows Server 2019 or higher, PowerShell 5.1 or higher
 # .AUTHOR:   bassran
-# .REVISION: 02/24/2026
+# .REVISION: 12/25/2026
 # ======================================================================================================
 
 [CmdletBinding(SupportsShouldProcess)]
