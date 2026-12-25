@@ -15,7 +15,7 @@ Dieses Repository enthält zwei unabhängige Update-Skripte und unterstützende 
 | Skript | Zweck |
 |--------|-------|
 | **`Update-HyperVHost.ps1`** | Aktualisiert einen **Hyper-V-Host**: Fahrt laufende VMs kontrolliert herunter, installiert Windows-Updates über die WUA-COM-API, führt bei Bedarf mehrere Neustarts durch und startet die VMs anschließend wieder. Der Zustand wird über Neustarts hinweg per Zustandsdatei und Boot-Scheduled-Task persisted. |
-| **`WindowsUpdateFull.ps1`** | **Allgemeines** 3-Schritt-Update (NuGet-Einrichtung → Windows-Updates via PSWindowsUpdate → Cleanup) mit E-Mail-Bericht. Behandelt **keine** Hyper-V-VMs. |
+| **`WindowsUpdateFull.ps1`** | **Allgemeines** Update für physische Maschinen und normale VMs (NuGet bei Bedarf → Windows-Updates via PSWindowsUpdate → bedarfsabhängige Neustarts/Resume → Cleanup) mit E-Mail-Bericht. Die VM-Behandlung auf dem Hyper-V-Host bleibt dem Hyper-V-Skript vorbehalten. |
 | **`Setup-MailPassword.ps1`** | Einmalige Einrichtung: Verschlüsselt das SMTP-Passwort (AES-256) und beschränkt die Dateiberechtigungen auf SYSTEM/Administratoren. |
 | **`Test-MailVersand.ps1`** | SMTP-Diagnosewerkzeug: Testet DNS, TCP-Konnektivität und sendet eine Test-E-Mail. |
 | **`WindowsUpdateFull_Starter.cmd`** | Starter für `WindowsUpdateFull.ps1` mit automatischer UAC-Erhöhung. |
@@ -91,13 +91,16 @@ Wenn du den Update-Prozess manuell abbrechen musst:
 
 ### Features
 
-Dreistufige Ausführung mit Systemneustarts dazwischen:
+Zustandsbasierte Ausführung mit bedarfsabhängigen Neustarts:
 
-- **Schritt 1**: Installiert den NuGet-Paketprovider (Voraussetzung für PSWindowsUpdate), erstellt dann einen Scheduled Task zur automatischen Fortsetzung nach dem Neustart
-- **Schritt 2**: Prüft Windows-Updates und installiert sie über das `PSWindowsUpdate`-Modul, ohne Netzwerkadapter neu zu starten
-- **Schritt 3**: Startet optional ausschließlich die über `-RestartNetworkAdapter` ausgewählten Netzwerkadapter neu, führt Cleanup und Entfernen des Scheduled Tasks durch und versendet das Log per E-Mail
+- **Initial**: Prüft den NuGet-Paketprovider und installiert ihn nur bei Bedarf; für diesen Schritt ist kein eigener Neustart vorgesehen.
+- **Updates**: Prüft und installiert Windows-Updates über `PSWindowsUpdate` und wertet danach den tatsächlichen Neustartbedarf aus.
+- **RebootPending**: Startet nur bei ausstehendem Neustart neu und setzt über einen Scheduled Task fort. Mehrere Neustart-Runden sind über `-MaxRestartRounds` begrenzbar (Standard 3).
+- **Cleanup**: Startet optional ausschließlich die über `-RestartNetworkAdapter` ausgewählten Netzwerkadapter neu, entfernt Task und State und versendet das Log per E-Mail.
+- **Robustheit**: Globaler Mutex, atomar geschriebener JSON-State unter `%ProgramData\WindowsUpdateScript\state.json`, WhatIf und sicherer Abbruch bei unlesbarem oder ungültigem State.
+- **Legacy-Migration**: Ein vorhandener Schrittmarker `%ProgramData\WindowsUpdateScript_step.txt` wird beim nächsten Start in den JSON-State überführt.
 
-> **Hinweis**: Dieses Skript behandelt **keine** Hyper-V-VMs. Für Hyper-V-Hosts verwende stattdessen `Update-HyperVHost.ps1`.
+> **Hinweis**: Dieses Skript ist für physische Maschinen und normale VMs vorgesehen. Die kontrollierte Behandlung der VMs auf einem Hyper-V-Host übernimmt `Update-HyperVHost.ps1`.
 
 ### Verwendung
 
@@ -107,9 +110,21 @@ Dreistufige Ausführung mit Systemneustarts dazwischen:
 4. Führe `WindowsUpdateFull_Starter.cmd` als Administrator aus (oder direkt: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1`)
 5. Warte auf die Status-E-Mail
 
+### Parameter
+
+| Parameter | Standard | Beschreibung |
+|-----------|----------|--------------|
+| `-MaxRestartRounds` | `3` | Maximale Anzahl von Resume-Runden nach Neustarts (1–10) |
+| `-RestartNetworkAdapter` | `@()` | Exakte Namen der Adapter, die abschließend optional neu gestartet werden |
+| `-StateDirectory` | `%ProgramData%\WindowsUpdateScript` | Verzeichnis für die JSON-Zustandsdatei |
+| `-ResumeTaskName` | `WindowsUpdate-Script` | Name des Scheduled Tasks für die Fortsetzung nach dem Start |
+| `-StartupDelaySeconds` | `60` | Wartezeit nach dem Systemstart vor dem Resume (0–600) |
+| `-WhatIf` | `$false` | Probelauf ohne Installationen, Neustarts, Task- oder State-Änderungen |
+
 Ein abschließender Netzwerkadapter-Neustart ist optional und wird nur für explizit benannte Adapter ausgeführt. Beispiel in einer administrativen PowerShell:
 
 ```powershell
+.\WindowsUpdateFull.ps1 -WhatIf
 .\WindowsUpdateFull.ps1 -RestartNetworkAdapter @('Ethernet', 'Management')
 ```
 
@@ -143,8 +158,9 @@ Das Werkzeug prüft: Zugangsdaten → Passwort-Entschlüsselung → DNS-Auflösu
 
 ```
 WindowsServerUpdater/
+├── .gitignore                      # Lokales Tests-Verzeichnis ausgeschlossen
 ├── Update-HyperVHost.ps1           # Hyper-V-Host-Update (VM-bewusst, Multi-Reboot)
-├── WindowsUpdateFull.ps1           # Allgemeines 3-Schritt-Update
+├── WindowsUpdateFull.ps1           # Zustandsbasiertes Update für physische Maschinen und VMs
 ├── WindowsUpdateFull_Starter.cmd   # UAC-Startprogramm für WindowsUpdateFull.ps1
 ├── Setup-MailPassword.ps1          # SMTP-Zugangsdaten-Setup (AES-256-verschlüsselt)
 ├── Test-MailVersand.ps1            # SMTP-Diagnosewerkzeug
@@ -166,7 +182,7 @@ This repository contains two independent update scripts and supporting tools:
 | Script | Purpose |
 |--------|---------|
 | **`Update-HyperVHost.ps1`** | Updates a **Hyper-V host**: shuts down running VMs gracefully, installs Windows updates via the WUA COM API, performs multiple reboots as needed, and restarts the VMs afterwards. State is persisted across reboots via a state file and a boot scheduled task. |
-| **`WindowsUpdateFull.ps1`** | **General-purpose** 3-step update (NuGet setup → Windows updates via PSWindowsUpdate → cleanup) with email reporting. Does **not** handle Hyper-V VMs. |
+| **`WindowsUpdateFull.ps1`** | **General-purpose** update for physical machines and normal VMs (NuGet when required → Windows updates via PSWindowsUpdate → needs-based reboots/resume → cleanup) with email reporting. VM handling on the Hyper-V host remains with the Hyper-V script. |
 | **`Setup-MailPassword.ps1`** | One-time setup: encrypts the SMTP password (AES-256) and restricts file permissions to SYSTEM/Administrators. |
 | **`Test-MailVersand.ps1`** | SMTP diagnostic tool: tests DNS, TCP connectivity, and sends a test email. |
 | **`WindowsUpdateFull_Starter.cmd`** | Launcher for `WindowsUpdateFull.ps1` with automatic UAC elevation. |
@@ -242,13 +258,16 @@ If you need to abort the update process manually:
 
 ### Features
 
-Three-stage execution separated by system restarts:
+State-based execution with needs-based reboots:
 
-- **Step 1**: Installs the NuGet package provider (required for PSWindowsUpdate), then creates a scheduled task for automatic continuation after reboot
-- **Step 2**: Checks for Windows updates and installs them via the `PSWindowsUpdate` module without restarting network adapters
-- **Step 3**: Optionally restarts only the network adapters selected with `-RestartNetworkAdapter`, performs cleanup, removes the scheduled task, and emails the log
+- **Initial**: Checks the NuGet package provider and installs it only when required; no dedicated reboot is performed for this step.
+- **Updates**: Checks for and installs Windows updates via `PSWindowsUpdate`, then evaluates the actual reboot requirement.
+- **RebootPending**: Reboots only when a reboot is pending and continues via a scheduled task. Multiple reboot rounds can be limited with `-MaxRestartRounds` (default 3).
+- **Cleanup**: Optionally restarts only the network adapters selected with `-RestartNetworkAdapter`, removes the task and state, and emails the log.
+- **Robustness**: Global mutex, atomically written JSON state under `%ProgramData\WindowsUpdateScript\state.json`, WhatIf, and a safe abort for unreadable or invalid state.
+- **Legacy migration**: An existing step marker at `%ProgramData\WindowsUpdateScript_step.txt` is converted to the JSON state on the next start.
 
-> **Note**: This script does **not** handle Hyper-V VMs. For Hyper-V hosts, use `Update-HyperVHost.ps1` instead.
+> **Note**: This script is intended for physical machines and normal VMs. Controlled handling of VMs on a Hyper-V host is performed by `Update-HyperVHost.ps1`.
 
 ### Usage
 
@@ -258,9 +277,21 @@ Three-stage execution separated by system restarts:
 4. Run `WindowsUpdateFull_Starter.cmd` as administrator (or directly: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1`)
 5. Wait for the status email
 
+### Parameters
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `-MaxRestartRounds` | `3` | Maximum number of resume rounds after reboots (1–10) |
+| `-RestartNetworkAdapter` | `@()` | Exact names of adapters to restart optionally at the end |
+| `-StateDirectory` | `%ProgramData%\WindowsUpdateScript` | Directory for the JSON state file |
+| `-ResumeTaskName` | `WindowsUpdate-Script` | Name of the scheduled task used to continue after startup |
+| `-StartupDelaySeconds` | `60` | Wait time after startup before resuming (0–600) |
+| `-WhatIf` | `$false` | Dry run without installations, reboots, task changes, or state changes |
+
 A final network adapter restart is optional and runs only for explicitly named adapters. Example in an administrative PowerShell:
 
 ```powershell
+.\WindowsUpdateFull.ps1 -WhatIf
 .\WindowsUpdateFull.ps1 -RestartNetworkAdapter @('Ethernet', 'Management')
 ```
 
@@ -294,8 +325,9 @@ The tool checks: credential files → password decryption → DNS resolution →
 
 ```
 WindowsServerUpdater/
+├── .gitignore                      # Local Tests directory excluded
 ├── Update-HyperVHost.ps1           # Hyper-V host update (VM-aware, multi-reboot)
-├── WindowsUpdateFull.ps1           # General-purpose 3-step update
+├── WindowsUpdateFull.ps1           # State-based update for physical machines and VMs
 ├── WindowsUpdateFull_Starter.cmd   # UAC-elevating launcher for WindowsUpdateFull.ps1
 ├── Setup-MailPassword.ps1          # SMTP credential setup (AES-256 encrypted)
 ├── Test-MailVersand.ps1            # SMTP diagnostic tool
