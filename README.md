@@ -186,6 +186,10 @@ Invoke-Pester -Path .\Pester -Output Detailed
 
 Sie decken die Ergebnisbewertung, Search-/Download-/Install-Gates, Teilerfolge, fehlende Einzelergebnisse, Reboot-Flags, Timeout-Pfade und die Verhinderung automatischer Neustarts beziehungsweise VM-Wiederherstellungen ab. Die echte COM-Anbindung ist zusätzlich auf einem Windows-Testsystem zu prüfen.
 
+### CI
+
+`.github/workflows/ci.yml` läuft bei Pushes auf `main`, bei Pull Requests und manuell über `workflow_dispatch`. Die Test-Matrix führt Pester 5.6.1 mit PowerShell 7 (`pwsh`) und Windows PowerShell 5.1 (`powershell`) aus. Ein zweiter Job prüft alle PowerShell-Dateien mit PSScriptAnalyzer 1.22.0 auf Errors. Echte WUA-COM-, ACL-, Scheduled-Task- und Hyper-V-Abläufe sind weiterhin auf einem dedizierten Windows-Testhost zu prüfen.
+
 ---
 
 ## E-Mail-Einrichtung (von beiden Skripten gemeinsam genutzt)
@@ -412,6 +416,10 @@ Invoke-Pester -Path .\Pester -Output Detailed
 ```
 
 They cover result evaluation, search/download/install gates, partial success, missing individual results, reboot flags, timeout paths, and prevention of automatic reboots or VM restores. The real COM integration must also be verified on a Windows test system.
+
+### CI
+
+`.github/workflows/ci.yml` runs on pushes to `main`, pull requests, and manually via `workflow_dispatch`. The test matrix runs Pester 5.6.1 with PowerShell 7 (`pwsh`) and Windows PowerShell 5.1 (`powershell`). A second job checks all PowerShell files for errors with PSScriptAnalyzer 1.22.0. Real WUA COM, ACL, scheduled-task, and Hyper-V workflows must still be verified on a dedicated Windows test host.
 
 ---
 
