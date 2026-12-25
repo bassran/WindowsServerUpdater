@@ -2,8 +2,9 @@
 # ======================================================================================================
 #  WindowsUpdateFull.ps1
 # .SYNOPSIS: Performs a state-based Windows system update with resume handling.
-#            Prerequisites are installed only when required, restarts are performed
-#            only when pending, and a status email is sent to the specified recipient.
+#            Installs only allowlisted security and quality updates. Prerequisites
+#            are installed only when required, restarts only when pending, and a
+#            status email is sent to the specified recipient.
 # .REQUIRES: Windows 10 Version 1809 or higher, Windows Server 2019 or higher, PowerShell 5.1 or higher
 # .AUTHOR:   bassran
 # .REVISION: 12/25/2026
@@ -21,7 +22,9 @@ param(
     [string]$ResumeTaskName = 'WindowsUpdate-Script',
 
     [ValidateRange(0, 600)]
-    [int]$StartupDelaySeconds = 60
+    [int]$StartupDelaySeconds = 60,
+
+    [switch]$PreviewOnly
 )
 
 Set-StrictMode -Version Latest
@@ -208,6 +211,149 @@ function Test-RebootPending {
     }
 
     return $false
+}
+
+function Get-UpdatePropertyValue {
+    param($InputObject, [string]$Name)
+
+    if ($null -eq $InputObject) {
+        return $null
+    }
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        return $null
+    }
+    return $property.Value
+}
+
+function Get-UpdatePolicyDecision {
+    param($Update)
+
+    $title = [string](Get-UpdatePropertyValue -InputObject $Update -Name 'Title')
+    $identity = Get-UpdatePropertyValue -InputObject $Update -Name 'Identity'
+    $updateID = [string](Get-UpdatePropertyValue -InputObject $identity -Name 'UpdateID')
+    $revisionNumber = 0
+    $revisionValue = Get-UpdatePropertyValue -InputObject $identity -Name 'RevisionNumber'
+    if ($null -ne $revisionValue) {
+        try {
+            $revisionNumber = [int]$revisionValue
+        }
+        catch {
+            $revisionNumber = 0
+        }
+    }
+
+    $kbIds = @()
+    foreach ($kb in @(Get-UpdatePropertyValue -InputObject $Update -Name 'KBArticleIDs')) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$kb)) {
+            $kbIds += [string]$kb
+        }
+    }
+
+    $categoryNames = @()
+    foreach ($category in @(Get-UpdatePropertyValue -InputObject $Update -Name 'Categories')) {
+        $name = Get-UpdatePropertyValue -InputObject $category -Name 'Name'
+        if ($null -eq $name -and $category -is [string]) {
+            $name = $category
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$name)) {
+            $categoryNames += [string]$name
+        }
+    }
+    $normalizedCategories = @($categoryNames | ForEach-Object {
+        $_.Trim().ToLowerInvariant() -replace '\s+', ' '
+    })
+
+    $isBeta = $false
+    $betaValue = Get-UpdatePropertyValue -InputObject $Update -Name 'IsBeta'
+    if ($null -ne $betaValue) {
+        $isBeta = [bool]$betaValue
+    }
+
+    $previewPattern = '(?i)\b(?:preview\w*|vorabversion\w*|vorschau\w*|insider\s+preview)\b'
+    $driverPattern = '(?i)\b(?:driver|treiber)\w*\b'
+    $featurePattern = '(?i)\b(?:feature\s+update|feature\s+upgrade|feature\s+pack|funktionsupdate\w*|upgrade\w*)\b'
+    $qualityPattern = '(?i)(servicing[ -]stack|wartungs[ -]?stack|cumulative\s+update|kumulatives\s+update|quality\s+update|qualit(?:\u00e4|ae)tsupdate|monthly\s+quality|monthly\s+rollup|update\s+rollup|security\s+only\s+update|security\s+monthly|\.NET\s+Framework\b|\.NET\s+(?:Core|Desktop\s+Runtime|Runtime)\b|\.NET\s*\d|security\s+update|sicherheitsupdate|critical\s+update|kritisches\s+update)'
+
+    $isAllowed = $false
+    $reason = ''
+    $securityCategory = @($normalizedCategories | Where-Object {
+        @('security updates', 'security update', 'sicherheitsupdates', 'sicherheitsupdate', 'critical updates', 'critical update', 'kritische updates', 'kritische update', 'kritisches update') -contains $_
+    } | Select-Object -First 1)
+    $generalCategory = @($normalizedCategories | Where-Object {
+        @('updates', 'update') -contains $_
+    } | Select-Object -First 1)
+    $rollupCategory = @($normalizedCategories | Where-Object {
+        @('update rollups', 'update rollup', 'updaterollups', 'updaterollup') -contains $_
+    } | Select-Object -First 1)
+    $driverCategory = @($normalizedCategories | Where-Object {
+        @('drivers', 'driver', 'treiber') -contains $_
+    } | Select-Object -First 1)
+    $previewCategory = @($normalizedCategories | Where-Object {
+        @('preview', 'previews', 'vorabversion', 'vorschau', 'insider preview') -contains $_
+    } | Select-Object -First 1)
+    $featureCategory = @($normalizedCategories | Where-Object {
+        @('upgrades', 'upgrade', 'feature packs', 'feature pack', 'featurepacks', 'featurepack', 'feature updates', 'feature update', 'funktionsupdates', 'funktionsupdate') -contains $_
+    } | Select-Object -First 1)
+
+    if ([string]::IsNullOrWhiteSpace($title)) {
+        $reason = 'Denied: the update title is missing.'
+    }
+    elseif ($isBeta -or $previewCategory.Count -gt 0 -or $title -match $previewPattern) {
+        $reason = 'Denied: preview updates are excluded.'
+    }
+    elseif ($driverCategory.Count -gt 0 -or $title -match $driverPattern) {
+        $reason = 'Denied: drivers are excluded.'
+    }
+    elseif ($featureCategory.Count -gt 0 -or $title -match $featurePattern) {
+        $reason = 'Denied: feature upgrades and feature packs are excluded.'
+    }
+    elseif ($securityCategory.Count -gt 0) {
+        $isAllowed = $true
+        $reason = "Allowed by security/critical category '$($securityCategory[0])'."
+    }
+    elseif ($generalCategory.Count -gt 0 -or $rollupCategory.Count -gt 0) {
+        if ($title -match $qualityPattern) {
+            $isAllowed = $true
+            $reason = 'Allowed by a security, servicing-stack, cumulative-quality, rollup, or .NET title.'
+        }
+        else {
+            $reason = 'Denied: the general Updates category requires an allowlisted security/quality title.'
+        }
+    }
+    else {
+        $categoryText = if ($categoryNames.Count -gt 0) { $categoryNames -join ', ' } else { '(none)' }
+        $reason = "Denied: no allowlisted category was found ($categoryText)."
+    }
+
+    $parsedUpdateID = [guid]::Empty
+    if ($isAllowed -and (-not [guid]::TryParse($updateID, [ref]$parsedUpdateID) -or $revisionNumber -le 0)) {
+        $isAllowed = $false
+        $reason = 'Denied: a valid UpdateID and RevisionNumber are required.'
+    }
+
+    return [pscustomobject]@{
+        Title = $title
+        UpdateID = $updateID
+        RevisionNumber = $revisionNumber
+        KbIds = [string[]]$kbIds
+        CategoryNames = [string[]]$categoryNames
+        IsBeta = $isBeta
+        IsAllowed = $isAllowed
+        Reason = $reason
+    }
+}
+
+function Write-UpdatePolicyDecision {
+    param($Decision)
+
+    $categoryText = if (@($Decision.CategoryNames).Count -gt 0) { @($Decision.CategoryNames) -join ', ' } else { '(none)' }
+    if ($Decision.IsAllowed) {
+        Write-Log "ALLOW: $($Decision.Title) [$categoryText] - $($Decision.Reason)"
+    }
+    else {
+        Write-Log "SKIP: $($Decision.Title) [$categoryText] - $($Decision.Reason)"
+    }
 }
 
 function Test-UpdateState {
@@ -453,6 +599,51 @@ function Register-UpdateResume {
     }
 }
 
+function Import-RequiredPSWindowsUpdate {
+    [CmdletBinding()]
+    param([switch]$AllowInstall)
+
+    $requiredVersion = [version]'2.2.1.5'
+    $availableModules = @(Get-Module -ListAvailable -Name PSWindowsUpdate -ErrorAction Stop)
+    $requiredModules = @($availableModules | Where-Object { $_.Version -eq $requiredVersion } | Select-Object -First 1)
+
+    if ($requiredModules.Count -eq 0 -and $AllowInstall -and $availableModules.Count -eq 0) {
+        Write-Log 'PSWindowsUpdate not found - installing exact version 2.2.1.5...'
+        Install-Module -Name PSWindowsUpdate -RequiredVersion '2.2.1.5' -Force -Scope AllUsers -ErrorAction Stop | Out-Null
+        $availableModules = @(Get-Module -ListAvailable -Name PSWindowsUpdate -ErrorAction Stop)
+        $requiredModules = @($availableModules | Where-Object { $_.Version -eq $requiredVersion } | Select-Object -First 1)
+    }
+
+    if ($requiredModules.Count -eq 0) {
+        $versions = @($availableModules | ForEach-Object { $_.Version.ToString() }) -join ', '
+        if ([string]::IsNullOrWhiteSpace($versions)) {
+            $versions = 'none'
+        }
+        throw "PSWindowsUpdate 2.2.1.5 is required. Found: $versions. No other version is imported or updated automatically."
+    }
+
+    Import-Module -Name PSWindowsUpdate -RequiredVersion $requiredVersion -Force -ErrorAction Stop
+}
+
+function Invoke-UpdatePreview {
+    try {
+        Write-Log 'Preview only: searching for updates without installing them.'
+        Import-RequiredPSWindowsUpdate
+        $updates = @(Get-WindowsUpdate -IgnoreReboot)
+        $decisions = @($updates | ForEach-Object { Get-UpdatePolicyDecision -Update $_ })
+        foreach ($decision in $decisions) {
+            Write-UpdatePolicyDecision -Decision $decision
+        }
+        $allowedCount = @($decisions | Where-Object { $_.IsAllowed }).Count
+        Write-Log ("Preview completed: {0} found, {1} allowlisted, {2} excluded. No updates, reboots, tasks, state, cleanup, adapters, or email were changed." -f $updates.Count, $allowedCount, ($updates.Count - $allowedCount))
+        return 0
+    }
+    catch {
+        Write-Log "Update preview failed: $_" 'ERROR'
+        return 1
+    }
+}
+
 function Invoke-Updates {
     [CmdletBinding(SupportsShouldProcess)]
     param()
@@ -466,32 +657,32 @@ function Invoke-Updates {
     }
 
     try {
-        Write-Log 'Checking PSWindowsUpdate module...'
-        if (-not (Get-Module -ListAvailable -Name PSWindowsUpdate)) {
-            Write-Log 'PSWindowsUpdate not found - installing...'
-            Install-Module -Name PSWindowsUpdate -Force -Scope AllUsers -ErrorAction Stop | Out-Null
-            Write-Log 'PSWindowsUpdate installed.'
-        }
-        else {
-            Write-Log 'PSWindowsUpdate already present.'
-        }
-
-        Import-Module PSWindowsUpdate -Force -ErrorAction Stop
-        Write-Log 'PSWindowsUpdate module loaded.'
+        Write-Log 'Checking for the required PSWindowsUpdate version...'
+        Import-RequiredPSWindowsUpdate -AllowInstall
+        Write-Log 'PSWindowsUpdate 2.2.1.5 module loaded.'
 
         $ConfirmPreference = 'None'
         Write-Log 'Searching for available Windows updates...'
-        $updates = @(Get-WindowsUpdate -AcceptAll -IgnoreReboot)
+        $updates = @(Get-WindowsUpdate -IgnoreReboot)
+        $decisions = @($updates | ForEach-Object { Get-UpdatePolicyDecision -Update $_ })
+        $criteriaParts = @()
+        foreach ($decision in $decisions) {
+            Write-UpdatePolicyDecision -Decision $decision
+            if ($decision.IsAllowed) {
+                $criteriaParts += "(UpdateID = '$($decision.UpdateID)' and RevisionNumber = $($decision.RevisionNumber))"
+            }
+        }
 
-        if ($updates.Count -gt 0) {
-            Write-Log ("Updates found: " + $updates.Count + ' update(s). Starting installation...')
-            Install-WindowsUpdate -AcceptAll -IgnoreReboot -AutoReboot:$false | ForEach-Object {
+        if ($criteriaParts.Count -gt 0) {
+            $criteria = $criteriaParts -join ' or '
+            Write-Log ("Installing {0} allowlisted update(s) out of {1} found..." -f $criteriaParts.Count, $updates.Count)
+            Install-WindowsUpdate -Criteria $criteria -AcceptAll -IgnoreReboot -AutoReboot:$false | ForEach-Object {
                 Write-Log ('  Update: ' + $_.Title + ' - Status: ' + $_.Status)
             }
-            Write-Log 'Update installation completed.'
+            Write-Log 'Allowlisted update installation completed.'
         }
         else {
-            Write-Log 'No updates available.'
+            Write-Log ("No allowlisted updates to install ({0} found, {1} excluded)." -f $updates.Count, $decisions.Count)
         }
 
         if (Test-RebootPending) {
@@ -594,6 +785,13 @@ function Invoke-Resume {
     catch {
         return Invoke-Failure -Message ("Error during resume in round ${round}: $_")
     }
+}
+
+if ($PreviewOnly) {
+    Write-Log '================================================================'
+    Write-Log "Update preview started. Computer: $computerName"
+    $previewExitCode = Invoke-UpdatePreview
+    exit $previewExitCode
 }
 
 Write-Log '================================================================'
