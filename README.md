@@ -89,6 +89,8 @@ Wenn du den Update-Prozess manuell abbrechen musst:
 2. Lösche den Scheduled Task: `Unregister-ScheduledTask -TaskName 'HyperVHostUpdateResume' -Confirm:$false`
 3. Lösche die Zustandsdatei: `Remove-Item "$env:ProgramData\HyperVHostUpdate\state.json" -Force`
 
+Bei `UpdateTimeout` ist dieser manuelle Eingriff erforderlich; das Skript blockiert die automatische Fortsetzung und startet die VMs nicht selbst.
+
 ---
 
 ## WindowsUpdateFull.ps1 (Allgemeines Update)
@@ -141,6 +143,13 @@ Ein abschließender Netzwerkadapter-Neustart ist optional und wird nur für expl
 
 Ohne `-RestartNetworkAdapter` wird kein Adapter neu gestartet. Die Auswahl wird an den Scheduled Task übergeben und bleibt dadurch über die Neustarts hinweg erhalten.
 
+### Manueller Abbruch / UpdateTimeout
+
+Nach einem Abbruch oder `UpdateTimeout` zuerst den WUA-Zustand prüfen. Erst danach mit einem neuen Lauf fortfahren:
+
+1. Scheduled Task löschen: `Unregister-ScheduledTask -TaskName 'WindowsUpdate-Script' -Confirm:$false`
+2. Zustandsdatei löschen: `Remove-Item "$env:ProgramData\WindowsUpdateScript\state.json" -Force`
+
 ---
 
 ## Update-Auswahl und Preview (beide Skripte)
@@ -152,6 +161,30 @@ Beide Skripte verwenden dieselbe Allowlist-Logik und die native WUA-COM-API (`Mi
 - **`-PreviewOnly`:** Suche und Protokollierung der `ALLOW`-/`SKIP`-Entscheidungen ohne Installation, Neustart, VM-, Task-, State-, Cleanup-, Adapter- oder E-Mail-Aktionen.
 - **Suchfilter:** Über `-UpdateFilterString` kann der WUA-Suchfilter angepasst werden (Standard: `IsInstalled=0 and IsHidden=0`).
 - **Timeout:** Die Update-Suche und -Installation läuft als Hintergrund-Job mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s), damit ein hängender WUA-Dienst das Skript nicht blockieren kann.
+- **Ergebnisbewertung:** Suche, Download und Installation werden jeweils über das Gesamtergebnis und die Einzelergebnisse aller ausgewählten Updates bewertet (`GetUpdateResult(index)`). Als installiert zählen nur Updates mit `orcSucceeded` und ohne fehlerhaften HRESULT. Positive `WU_S_*`-HRESULTs werden nicht pauschal als Fehler behandelt; Warn- und Pending-Sonderfälle wie `WU_S_UPDATE_ERROR` werden konservativ bewertet.
+- **Konservative Fehlerbehandlung:** Bei Teilerfolgen, fehlenden oder widersprüchlichen Ergebnissen gibt es keinen OK-Abschluss und keinen automatischen Neustart. Nach einem Timeout oder unklarem WUA-Status blockiert der Zustand `UpdateTimeout` die automatische Fortsetzung; bei Hyper-V werden dann auch keine VMs automatisch gestartet.
+
+### Exitcodes
+
+| Code | Bedeutung |
+|------|-----------|
+| `0` | Vollständig erfolgreich, keine Updates erforderlich oder Preview erfolgreich |
+| `1` | Suche, Download oder Installation fehlgeschlagen beziehungsweise abgebrochen |
+| `2` | Aufruf- oder Voraussetzungfehler, beispielsweise fehlende Admin-Rechte, parallele Instanz oder ungültiger State |
+| `3` | Teilerfolg oder unklares Ergebnis, beispielsweise `orcSucceededWithErrors` oder fehlende Einzelergebnisse |
+| `4` | Timeout oder unklarer WUA-Installationszustand; automatische Fortsetzung ist blockiert |
+
+Nach `UpdateTimeout` müssen WUA-Zustand und bei Hyper-V die VMs manuell geprüft werden. Vor einem neuen Lauf sind der jeweilige Resume-Task und die Zustandsdatei nach dieser Prüfung zu entfernen.
+
+### Pester-Tests
+
+Die Tests unter `Pester/` verwenden gemockte WUA- und Hyper-V-Objekte und installieren keine echten Updates:
+
+```powershell
+Invoke-Pester -Path .\Pester -Output Detailed
+```
+
+Sie decken die Ergebnisbewertung, Search-/Download-/Install-Gates, Teilerfolge, fehlende Einzelergebnisse, Reboot-Flags, Timeout-Pfade und die Verhinderung automatischer Neustarts beziehungsweise VM-Wiederherstellungen ab. Die echte COM-Anbindung ist zusätzlich auf einem Windows-Testsystem zu prüfen.
 
 ---
 
@@ -187,6 +220,10 @@ WindowsServerUpdater/
 ├── WindowsUpdateFull_Starter.cmd   # UAC-Startprogramm für WindowsUpdateFull.ps1
 ├── Setup-MailPassword.ps1          # SMTP-Zugangsdaten-Setup (AES-256-verschlüsselt)
 ├── Test-MailVersand.ps1            # SMTP-Diagnosewerkzeug
+├── Pester/
+│   ├── WuaResult.Tests.ps1         # Tests für WUA-Ergebnisbewertung
+│   ├── WuaJob.Tests.ps1            # Tests für Search-/Download-/Install-Gates mit WUA-Mocks
+│   └── UpdateFlow.Tests.ps1        # Tests für Neustart-, Timeout- und Recovery-Pfade
 ├── LICENSE
 ├── README.md                       # Zweisprachige Dokumentation
 └── README.de.md                    # Verweis auf den deutschen Abschnitt
@@ -279,6 +316,8 @@ If you need to abort the update process manually:
 2. Delete the scheduled task: `Unregister-ScheduledTask -TaskName 'HyperVHostUpdateResume' -Confirm:$false`
 3. Delete the state file: `Remove-Item "$env:ProgramData\HyperVHostUpdate\state.json" -Force`
 
+After `UpdateTimeout`, this manual intervention is required; the script blocks automatic continuation and does not start the VMs itself.
+
 ---
 
 ## WindowsUpdateFull.ps1 (General-Purpose Update)
@@ -331,6 +370,13 @@ A final network adapter restart is optional and runs only for explicitly named a
 
 Without `-RestartNetworkAdapter`, no adapter is restarted. The selection is passed to the scheduled task and preserved across reboots.
 
+### Manual abort / UpdateTimeout
+
+After an abort or `UpdateTimeout`, verify the WUA state first. Only then continue with a new run:
+
+1. Delete the scheduled task: `Unregister-ScheduledTask -TaskName 'WindowsUpdate-Script' -Confirm:$false`
+2. Delete the state file: `Remove-Item "$env:ProgramData\WindowsUpdateScript\state.json" -Force`
+
 ---
 
 ## Update Selection and Preview (both scripts)
@@ -342,6 +388,30 @@ Both scripts use the same allowlist logic and the native WUA COM API (`Microsoft
 - **`-PreviewOnly`:** Searches and logs `ALLOW`/`SKIP` decisions without installation, reboot, VM, task, state, cleanup, adapter, or email actions.
 - **Search filter:** The WUA search filter can be customized via `-UpdateFilterString` (default: `IsInstalled=0 and IsHidden=0`).
 - **Timeout:** Update search and installation run as a background job with a configurable timeout (`-UpdateTimeoutSeconds`, default 7200s) so that a hanging WUA service cannot block the script.
+- **Result evaluation:** Search, download, and installation are evaluated using both the overall result and the individual result of every selected update (`GetUpdateResult(index)`). Only updates with `orcSucceeded` and no failing HRESULT count as installed. Positive `WU_S_*` HRESULTs are not blanket-treated as errors; warning and pending special cases such as `WU_S_UPDATE_ERROR` are evaluated conservatively.
+- **Conservative failure handling:** Partial success, missing results, or contradictory results never produce an OK completion or an automatic reboot. After a timeout or unclear WUA state, the `UpdateTimeout` state blocks automatic continuation; on Hyper-V, VMs are not started automatically either.
+
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Fully successful, no updates required, or successful preview |
+| `1` | Search, download, or installation failed or was aborted |
+| `2` | Invocation or prerequisite error, such as missing administrator rights, a parallel instance, or invalid state |
+| `3` | Partial success or unclear result, such as `orcSucceededWithErrors` or missing individual results |
+| `4` | Timeout or unclear WUA installation state; automatic continuation is blocked |
+
+After `UpdateTimeout`, manually verify the WUA state and, on Hyper-V, the VMs. Before a new run, remove the respective resume task and state file after this verification.
+
+### Pester tests
+
+The tests under `Pester/` use mocked WUA and Hyper-V objects and do not install real updates:
+
+```powershell
+Invoke-Pester -Path .\Pester -Output Detailed
+```
+
+They cover result evaluation, search/download/install gates, partial success, missing individual results, reboot flags, timeout paths, and prevention of automatic reboots or VM restores. The real COM integration must also be verified on a Windows test system.
 
 ---
 
@@ -377,6 +447,10 @@ WindowsServerUpdater/
 ├── WindowsUpdateFull_Starter.cmd   # UAC-elevating launcher for WindowsUpdateFull.ps1
 ├── Setup-MailPassword.ps1          # SMTP credential setup (AES-256 encrypted)
 ├── Test-MailVersand.ps1            # SMTP diagnostic tool
+├── Pester/
+│   ├── WuaResult.Tests.ps1         # WUA result evaluation tests
+│   ├── WuaJob.Tests.ps1            # Search/download/install gate tests with WUA mocks
+│   └── UpdateFlow.Tests.ps1        # Reboot, timeout, and recovery path tests
 ├── LICENSE
 ├── README.md                       # Bilingual documentation
 └── README.de.md                    # Link to the German section

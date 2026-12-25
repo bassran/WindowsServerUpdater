@@ -689,6 +689,223 @@ function Invoke-HostRestart {
     }
 }
 
+function ConvertTo-HResultText {
+    param([object]$HResult)
+
+    if ($null -eq $HResult) {
+        return 'n/a'
+    }
+    return '0x{0:X8}' -f [int]$HResult
+}
+
+function Get-WuaResultCodeName {
+    param([object]$ResultCode)
+
+    if ($null -eq $ResultCode) {
+        return 'n/a'
+    }
+
+    switch ([int]$ResultCode) {
+        0 { return 'NotStarted' }
+        1 { return 'InProgress' }
+        2 { return 'Succeeded' }
+        3 { return 'SucceededWithErrors' }
+        4 { return 'Failed' }
+        5 { return 'Aborted' }
+        default { return "Unknown ($ResultCode)" }
+    }
+}
+
+function Get-WuaSingleResultClassification {
+    param(
+        [object]$HResult,
+        [object]$ResultCode
+    )
+
+    if ($null -eq $HResult -or $null -eq $ResultCode) {
+        return 'Unknown'
+    }
+    if ([int]$HResult -lt 0) {
+        return 'Failed'
+    }
+    if ([int]$HResult -eq 0x00242015) {
+        return 'InProgress'
+    }
+    if ([int]$HResult -eq 0x00240003 -and [int]$ResultCode -eq 2) {
+        return 'Warning'
+    }
+    if ([int]$HResult -eq 0x00240004 -and [int]$ResultCode -eq 2) {
+        return 'Unknown'
+    }
+
+    switch ([int]$ResultCode) {
+        0 { return 'Unknown' }
+        1 { return 'InProgress' }
+        2 { return 'Succeeded' }
+        3 { return 'Warning' }
+        4 { return 'Failed' }
+        5 { return 'Aborted' }
+        default { return 'Unknown' }
+    }
+}
+
+function Get-WuaOperationOutcome {
+    param(
+        [object]$HResult,
+        [object]$ResultCode,
+        [object[]]$UpdateResults = @(),
+        [string]$ResultCodeProperty = 'InstallResultCode',
+        [string]$HResultProperty = 'InstallHResult'
+    )
+
+    $overallClassification = Get-WuaSingleResultClassification -HResult $HResult -ResultCode $ResultCode
+    $succeededCount = 0
+    $failedCount = 0
+    $abortedCount = 0
+    $warningCount = 0
+    $unknownCount = 0
+    $inProgressCount = 0
+    $updateClassifications = @()
+
+    foreach ($update in @($UpdateResults)) {
+        $updateHResult = $null
+        $updateResultCode = $null
+        if ($null -ne $update) {
+            if ($null -ne $update.PSObject.Properties[$HResultProperty]) {
+                $updateHResult = $update.$HResultProperty
+            }
+            if ($null -ne $update.PSObject.Properties[$ResultCodeProperty]) {
+                $updateResultCode = $update.$ResultCodeProperty
+            }
+        }
+
+        $classification = Get-WuaSingleResultClassification -HResult $updateHResult -ResultCode $updateResultCode
+        $updateClassifications += $classification
+        switch ($classification) {
+            'Succeeded' { $succeededCount++ }
+            'Failed' { $failedCount++ }
+            'Aborted' { $abortedCount++ }
+            'Warning' { $warningCount++ }
+            'InProgress' { $inProgressCount++ }
+            default { $unknownCount++ }
+        }
+    }
+
+    $classifications = @($overallClassification) + $updateClassifications
+    if ($classifications -contains 'InProgress') {
+        $outcome = 'InProgress'
+        $exitCode = 4
+    }
+    elseif ($classifications -contains 'Failed' -or $classifications -contains 'Aborted') {
+        $exitCode = 1
+        if ($succeededCount -gt 0) {
+            $outcome = 'PartialSuccess'
+        }
+        elseif ($overallClassification -eq 'Aborted' -or ($abortedCount -gt 0 -and $failedCount -eq 0)) {
+            $outcome = 'Aborted'
+        }
+        else {
+            $outcome = 'Failed'
+        }
+    }
+    elseif ($classifications -contains 'Warning' -or $classifications -contains 'Unknown') {
+        $exitCode = 3
+        if ($succeededCount -gt 0) {
+            $outcome = 'PartialSuccess'
+        }
+        else {
+            $outcome = 'Unknown'
+        }
+    }
+    else {
+        $outcome = 'Succeeded'
+        $exitCode = 0
+    }
+
+    $reason = "Overall=$overallClassification; Updates: Succeeded=$succeededCount, Failed=$failedCount, Aborted=$abortedCount, Warning=$warningCount, Unknown=$unknownCount, InProgress=$inProgressCount"
+    return [pscustomobject]@{
+        Outcome = $outcome
+        ExitCode = $exitCode
+        Reason = $reason
+        OverallClassification = $overallClassification
+        SucceededCount = $succeededCount
+        FailedCount = $failedCount
+        AbortedCount = $abortedCount
+        WarningCount = $warningCount
+        UnknownCount = $unknownCount
+        InProgressCount = $inProgressCount
+    }
+}
+
+function New-WuaUpdateResult {
+    param([bool]$PreviewOnly = $false)
+
+    return [pscustomobject]@{
+        Found = 0
+        Allowed = 0
+        Selected = 0
+        Downloaded = 0
+        Installed = 0
+        Failed = 0
+        Aborted = 0
+        Warning = 0
+        Unknown = 0
+        InProgress = 0
+        Outcome = 'NotStarted'
+        ExitCode = 3
+        Message = ''
+        RebootRequired = $false
+        PreviewOnly = $PreviewOnly
+        SearchHResult = $null
+        SearchResultCode = $null
+        DownloadHResult = $null
+        DownloadResultCode = $null
+        InstallHResult = $null
+        InstallResultCode = $null
+        Decisions = @()
+        UpdateResults = @()
+    }
+}
+
+function Write-WuaUpdateResult {
+    param($Result)
+
+    $level = 'Info'
+    if ([int]$Result.ExitCode -eq 3) {
+        $level = 'Warning'
+    }
+    elseif ([int]$Result.ExitCode -ne 0) {
+        $level = 'Error'
+    }
+    Write-Log -Level $level -Message "WUA outcome: $($Result.Outcome) (ExitCode=$($Result.ExitCode)). $($Result.Message)"
+
+    foreach ($update in @($Result.UpdateResults)) {
+        $classification = Get-WuaSingleResultClassification -HResult $update.DownloadHResult -ResultCode $update.DownloadResultCode
+        if ($null -ne $update.InstallResultCode -or $null -ne $update.InstallHResult) {
+            $classification = Get-WuaSingleResultClassification -HResult $update.InstallHResult -ResultCode $update.InstallResultCode
+        }
+
+        $updateLevel = 'Info'
+        if (@('Warning', 'Unknown', 'InProgress') -contains $classification) {
+            $updateLevel = 'Warning'
+        }
+        elseif (@('Failed', 'Aborted') -contains $classification) {
+            $updateLevel = 'Error'
+        }
+
+        $kbText = (@($update.KbIds) -join ', ')
+        $downloadCode = Get-WuaResultCodeName -ResultCode $update.DownloadResultCode
+        $installCode = Get-WuaResultCodeName -ResultCode $update.InstallResultCode
+        $downloadHResult = ConvertTo-HResultText -HResult $update.DownloadHResult
+        $installHResult = ConvertTo-HResultText -HResult $update.InstallHResult
+        Write-Log -Level $updateLevel -Message "Update: $($update.Title) [$($update.UpdateID)] KB=$kbText Download=$downloadCode ($downloadHResult) Install=$installCode ($installHResult) RebootRequired=$($update.RebootRequired) Error=$($update.Error)"
+    }
+
+    if ([bool]$Result.RebootRequired) {
+        Write-Log -Level Warning -Message 'WUA meldet: Neustart erforderlich.'
+    }
+}
+
 function Invoke-WuaUpdateJob {
     param(
         [string]$Filter,
@@ -697,13 +914,22 @@ function Invoke-WuaUpdateJob {
     )
 
     $mode = if ($PreviewOnly) { 'Preview' } else { 'Install' }
-    Write-Log "Windows Update: $mode search with filter '$Filter' (Timeout: ${TimeoutSeconds}s) ..."
+    Write-Log -Level Info -Message "Windows Update: $mode search with filter '$Filter' (Timeout: ${TimeoutSeconds}s) ..."
     $policyInitialization = [scriptblock]::Create(@(
         'function Get-UpdatePropertyValue {'
         ${function:Get-UpdatePropertyValue}.ToString()
         '}'
         'function Get-UpdatePolicyDecision {'
         ${function:Get-UpdatePolicyDecision}.ToString()
+        '}'
+        'function Get-WuaSingleResultClassification {'
+        ${function:Get-WuaSingleResultClassification}.ToString()
+        '}'
+        'function Get-WuaOperationOutcome {'
+        ${function:Get-WuaOperationOutcome}.ToString()
+        '}'
+        'function New-WuaUpdateResult {'
+        ${function:New-WuaUpdateResult}.ToString()
         '}'
     ) -join [Environment]::NewLine)
     $jobArguments = @($Filter, [bool]$PreviewOnly)
@@ -718,66 +944,157 @@ function Invoke-WuaUpdateJob {
         $downloader = $null
         $installer = $null
         $selectedUpdates = $null
+        $downloadResult = $null
+        $installResult = $null
         try {
+            $result = New-WuaUpdateResult -PreviewOnly $PreviewOnly
             $session = New-Object -ComObject 'Microsoft.Update.Session'
             $searcher = $session.CreateUpdateSearcher()
             $searcher.Online = $true
             $searchResult = $searcher.Search($Filter)
-            $updateCount = [int]$searchResult.Updates.Count
-            $decisions = @()
-            $installedCount = 0
-            $rebootRequired = $false
+            $result.SearchHResult = $searchResult.HResult
+            $result.SearchResultCode = $searchResult.ResultCode
+            $result.Found = [int]$searchResult.Updates.Count
 
-            if (-not $PreviewOnly -and $updateCount -gt 0) {
+            $searchOutcome = Get-WuaOperationOutcome -HResult $result.SearchHResult -ResultCode $result.SearchResultCode -UpdateResults @()
+            if ($searchOutcome.ExitCode -ne 0) {
+                $result.Outcome = $searchOutcome.Outcome
+                $result.ExitCode = $searchOutcome.ExitCode
+                $result.Message = "Search: $($searchOutcome.Reason)"
+                return $result
+            }
+
+            $selectedMetadata = @()
+            if (-not $PreviewOnly -and $result.Found -gt 0) {
                 $selectedUpdates = New-Object -ComObject 'Microsoft.Update.UpdateColl'
             }
 
             foreach ($update in $searchResult.Updates) {
                 $decision = Get-UpdatePolicyDecision -Update $update
-                $decisions += $decision
+                $result.Decisions += $decision
                 if (-not $PreviewOnly -and $decision.IsAllowed) {
                     $selectedUpdates.Add($update) | Out-Null
+                    $selectedMetadata += $decision
                 }
             }
 
-            $allowedCount = @($decisions | Where-Object { $_.IsAllowed }).Count
-            if (-not $PreviewOnly -and $null -ne $selectedUpdates -and [int]$selectedUpdates.Count -gt 0) {
-                foreach ($update in $selectedUpdates) {
-                    if (-not $update.EulaAccepted) {
-                        $update.AcceptEula()
+            $result.Allowed = @($result.Decisions | Where-Object { $_.IsAllowed }).Count
+            $result.Selected = @($selectedMetadata).Count
+            if ($PreviewOnly -or $result.Selected -eq 0) {
+                $result.Outcome = 'Succeeded'
+                $result.ExitCode = 0
+                return $result
+            }
+
+            foreach ($update in $selectedUpdates) {
+                if (-not $update.EulaAccepted) {
+                    $update.AcceptEula()
+                }
+            }
+
+            $downloader = $session.CreateUpdateDownloader()
+            $downloader.Updates = $selectedUpdates
+            $downloadResult = $downloader.Download()
+            $result.DownloadHResult = $downloadResult.HResult
+            $result.DownloadResultCode = $downloadResult.ResultCode
+
+            for ($i = 0; $i -lt $result.Selected; $i++) {
+                $metadata = $selectedMetadata[$i]
+                $entry = [pscustomobject]@{
+                    Title = [string]$metadata.Title
+                    UpdateID = [string]$metadata.UpdateID
+                    RevisionNumber = [int]$metadata.RevisionNumber
+                    KbIds = [string[]]@($metadata.KbIds)
+                    DownloadHResult = $null
+                    DownloadResultCode = $null
+                    InstallHResult = $null
+                    InstallResultCode = $null
+                    RebootRequired = $false
+                    Error = ''
+                }
+                $updateDownloadResult = $null
+                try {
+                    $updateDownloadResult = $downloadResult.GetUpdateResult($i)
+                    $entry.DownloadHResult = $updateDownloadResult.HResult
+                    $entry.DownloadResultCode = $updateDownloadResult.ResultCode
+                }
+                catch {
+                    $entry.Error = [string]$_
+                }
+                finally {
+                    if ($null -ne $updateDownloadResult) {
+                        try {
+                            [System.Runtime.InteropServices.Marshal]::ReleaseComObject($updateDownloadResult) | Out-Null
+                        }
+                        catch { }
                     }
                 }
-
-                $downloader = $session.CreateUpdateDownloader()
-                $downloader.Updates = $selectedUpdates
-                $downloadResult = $downloader.Download()
-                if ([int]$downloadResult.HResult -ne 0) {
-                    $hr = [Convert]::ToString([int]$downloadResult.HResult, 16)
-                    throw "Download fehlgeschlagen (HRESULT 0x$hr)"
-                }
-
-                $installer = $session.CreateUpdateInstaller()
-                $installer.Updates = $selectedUpdates
-                $installResult = $installer.Install()
-                if ([int]$installResult.HResult -ne 0) {
-                    $hr = [Convert]::ToString([int]$installResult.HResult, 16)
-                    throw "Installation fehlgeschlagen (HRESULT 0x$hr)"
-                }
-                $installedCount = [int]$selectedUpdates.Count
-                $rebootRequired = [bool]$installResult.RebootRequired
+                $result.UpdateResults += $entry
             }
 
-            return [pscustomobject]@{
-                Found = $updateCount
-                Installed = $installedCount
-                Allowed = $allowedCount
-                Decisions = @($decisions)
-                RebootRequired = $rebootRequired
-                PreviewOnly = [bool]$PreviewOnly
+            $downloadOutcome = Get-WuaOperationOutcome -HResult $result.DownloadHResult -ResultCode $result.DownloadResultCode -UpdateResults $result.UpdateResults -ResultCodeProperty 'DownloadResultCode' -HResultProperty 'DownloadHResult'
+            $result.Downloaded = $downloadOutcome.SucceededCount
+            $result.Failed = $downloadOutcome.FailedCount
+            $result.Aborted = $downloadOutcome.AbortedCount
+            $result.Warning = $downloadOutcome.WarningCount
+            $result.Unknown = $downloadOutcome.UnknownCount
+            $result.InProgress = $downloadOutcome.InProgressCount
+            if ($downloadOutcome.ExitCode -ne 0) {
+                $result.Outcome = $downloadOutcome.Outcome
+                $result.ExitCode = $downloadOutcome.ExitCode
+                $result.Message = "Download: $($downloadOutcome.Reason)"
+                return $result
             }
+
+            $installer = $session.CreateUpdateInstaller()
+            $installer.Updates = $selectedUpdates
+            $installResult = $installer.Install()
+            $result.InstallHResult = $installResult.HResult
+            $result.InstallResultCode = $installResult.ResultCode
+            $result.RebootRequired = [bool]$installResult.RebootRequired
+
+            for ($i = 0; $i -lt $result.Selected; $i++) {
+                $entry = $result.UpdateResults[$i]
+                $updateInstallResult = $null
+                try {
+                    $updateInstallResult = $installResult.GetUpdateResult($i)
+                    $entry.InstallHResult = $updateInstallResult.HResult
+                    $entry.InstallResultCode = $updateInstallResult.ResultCode
+                    $entry.RebootRequired = [bool]$updateInstallResult.RebootRequired
+                    if ($entry.RebootRequired) {
+                        $result.RebootRequired = $true
+                    }
+                }
+                catch {
+                    if (-not [string]::IsNullOrWhiteSpace($entry.Error)) {
+                        $entry.Error += '; '
+                    }
+                    $entry.Error += [string]$_
+                }
+                finally {
+                    if ($null -ne $updateInstallResult) {
+                        try {
+                            [System.Runtime.InteropServices.Marshal]::ReleaseComObject($updateInstallResult) | Out-Null
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            $installOutcome = Get-WuaOperationOutcome -HResult $result.InstallHResult -ResultCode $result.InstallResultCode -UpdateResults $result.UpdateResults -ResultCodeProperty 'InstallResultCode' -HResultProperty 'InstallHResult'
+            $result.Outcome = $installOutcome.Outcome
+            $result.ExitCode = $installOutcome.ExitCode
+            $result.Message = "Installation: $($installOutcome.Reason)"
+            $result.Installed = $installOutcome.SucceededCount
+            $result.Failed = $installOutcome.FailedCount
+            $result.Aborted = $installOutcome.AbortedCount
+            $result.Warning = $installOutcome.WarningCount
+            $result.Unknown = $installOutcome.UnknownCount
+            $result.InProgress = $installOutcome.InProgressCount
+            return $result
         }
         finally {
-            foreach ($com in @($installer, $downloader, $selectedUpdates, $searcher, $session)) {
+            foreach ($com in @($installResult, $downloadResult, $installer, $downloader, $selectedUpdates, $searcher, $session)) {
                 if ($null -ne $com) {
                     try {
                         [System.Runtime.InteropServices.Marshal]::ReleaseComObject($com) | Out-Null
@@ -791,8 +1108,12 @@ function Invoke-WuaUpdateJob {
     try {
         $done = Wait-Job -Job $job -Timeout $TimeoutSeconds
         if (-not $done) {
-            Write-Log -Level Error "Windows Update: Timeout nach ${TimeoutSeconds}s ueberschritten - Job wird abgebrochen."
-            throw "Windows Update: Timeout nach ${TimeoutSeconds}s ueberschritten."
+            Write-Log -Level Error -Message "Windows Update: Timeout nach ${TimeoutSeconds}s ueberschritten - Job wird abgebrochen."
+            $timeoutResult = New-WuaUpdateResult -PreviewOnly $PreviewOnly
+            $timeoutResult.Outcome = 'InProgress'
+            $timeoutResult.ExitCode = 4
+            $timeoutResult.Message = "Windows Update: Timeout nach ${TimeoutSeconds}s ueberschritten. Der Installationszustand ist unklar."
+            return $timeoutResult
         }
 
         $result = Receive-Job -Job $job -ErrorAction Stop | Select-Object -Last 1
@@ -814,35 +1135,38 @@ function Invoke-WindowsUpdate {
     )
 
     if (-not $PSCmdlet.ShouldProcess('Windows Update', "Allowlisted Updates suchen und installieren (Filter: $Filter)")) {
-        Write-Log 'WhatIf: Windows Update NICHT ausgefuehrt.'
-        return $false
+        Write-Log -Level Info -Message 'WhatIf: Windows Update NICHT ausgefuehrt.'
+        $whatIfResult = New-WuaUpdateResult
+        $whatIfResult.Outcome = 'WhatIf'
+        $whatIfResult.ExitCode = 0
+        $whatIfResult.Message = 'WhatIf: keine Update-Aktionen ausgefuehrt.'
+        return $whatIfResult
     }
 
-    $result = Invoke-WuaUpdateJob -Filter $Filter -TimeoutSeconds $TimeoutSeconds
-    foreach ($decision in @($result.Decisions)) {
+    $updateResult = Invoke-WuaUpdateJob -Filter $Filter -TimeoutSeconds $TimeoutSeconds
+    foreach ($decision in @($updateResult.Decisions)) {
         Write-UpdatePolicyDecision -Decision $decision
     }
+    Write-WuaUpdateResult -Result $updateResult
 
-    if ([int]$result.Found -eq 0) {
-        Write-Log 'Windows Update: 0 Updates gefunden.'
-        if (Test-RebootPending) {
-            Write-Log 'Keine neuen Updates, aber das System meldet ausstehende Neustarts.'
-            return $true
+    if (-not [bool]$updateResult.PreviewOnly -and (Test-RebootPending)) {
+        $updateResult.RebootRequired = $true
+        Write-Log -Level Warning -Message 'System meldet: Neustart ausstehend.'
+    }
+
+    if ($updateResult.ExitCode -eq 0) {
+        if ([int]$updateResult.Found -eq 0) {
+            Write-Log -Level Info -Message 'Windows Update: 0 Updates gefunden.'
         }
-        Write-Log 'Keine Updates, kein Neustart ausstehend.'
-        return $false
+        elseif ([int]$updateResult.Selected -eq 0) {
+            Write-Log -Level Info -Message "Windows Update: $($updateResult.Found) Update(s) gefunden, keine allowlisted Installation erforderlich."
+        }
+        else {
+            Write-Log -Level Info -Message "Windows Update: $($updateResult.Installed) allowlisted Update(s) von $($updateResult.Selected) installiert."
+        }
     }
 
-    if ([int]$result.Installed -eq 0) {
-        Write-Log "Windows Update: $($result.Found) Update(s) gefunden, keine allowlisted Installation erforderlich."
-        return (Test-RebootPending)
-    }
-
-    Write-Log "Windows Update: $($result.Installed) allowlisted Update(s) von $($result.Found) installiert."
-    if ([bool]$result.RebootRequired) {
-        Write-Log 'Windows Update meldet: Neustart erforderlich.'
-    }
-    return (([bool]$result.RebootRequired) -or (Test-RebootPending))
+    return $updateResult
 }
 
 function Invoke-UpdatePreview {
@@ -852,17 +1176,75 @@ function Invoke-UpdatePreview {
     )
 
     try {
-        $result = Invoke-WuaUpdateJob -Filter $Filter -TimeoutSeconds $TimeoutSeconds -PreviewOnly
-        foreach ($decision in @($result.Decisions)) {
+        $updateResult = Invoke-WuaUpdateJob -Filter $Filter -TimeoutSeconds $TimeoutSeconds -PreviewOnly
+        foreach ($decision in @($updateResult.Decisions)) {
             Write-UpdatePolicyDecision -Decision $decision
         }
-        Write-Log ("Preview completed: {0} found, {1} allowlisted, {2} excluded. No updates, reboots, VMs, tasks, state, or email were changed." -f $result.Found, $result.Allowed, ([int]$result.Found - [int]$result.Allowed))
-        return 0
+        Write-WuaUpdateResult -Result $updateResult
+        if ($updateResult.ExitCode -eq 0) {
+            Write-Log -Level Info -Message ("Preview completed: {0} found, {1} allowlisted, {2} excluded. No updates, reboots, VMs, tasks, state, or email were changed." -f $updateResult.Found, $updateResult.Allowed, ([int]$updateResult.Found - [int]$updateResult.Allowed))
+            return 0
+        }
+        Write-Log -Level Error -Message "Update preview failed: $($updateResult.Outcome). $($updateResult.Message)"
+        return [int]$updateResult.ExitCode
     }
     catch {
-        Write-Log -Level Error "Update preview failed: $_"
+        Write-Log -Level Error -Message "Update preview failed: $_"
         return 1
     }
+}
+
+function Invoke-HyperVUpdateFailure {
+    param(
+        $UpdateResult,
+        [string[]]$VmNames,
+        $State,
+        [hashtable]$EmailConfig,
+        [string]$TaskName,
+        [int]$Round = 0
+    )
+
+    $exitCode = [int]$UpdateResult.ExitCode
+    if ($exitCode -eq 0) {
+        $exitCode = 1
+    }
+    $roundText = ''
+    if ($Round -gt 0) {
+        $roundText = " in Runde $Round"
+    }
+
+    Write-Log -Level Error -Message "Windows Update$roundText ended with outcome '$($UpdateResult.Outcome)' (ExitCode=$exitCode). $($UpdateResult.Message)"
+    if ([bool]$UpdateResult.RebootRequired) {
+        Write-Log -Level Warning -Message 'Neustart erforderlich; wegen des Update-Fehlers erfolgt kein automatischer Neustart.'
+    }
+
+    if ($exitCode -eq 4) {
+        Write-Log -Level Error -Message 'WUA-Status unklar: keine automatische VM-Wiederherstellung und kein Host-Neustart. Die Zustandsdatei bleibt zur Diagnose erhalten.'
+        if ($null -ne $State) {
+            $State.Phase = 'UpdateTimeout'
+            $State.LastNote = 'WUA-Timeout oder unklarer Installationszustand'
+            Write-UpdateState $State
+        }
+        try {
+            Remove-ResumeTask -TaskName $TaskName
+        }
+        catch {
+            Write-Log -Level Warning -Message "Resume-Task konnte nicht entfernt werden: $_"
+        }
+    }
+    else {
+        Invoke-VmRestore -VmNames $VmNames
+        Remove-ResumeTask -TaskName $TaskName
+        Remove-UpdateState
+    }
+
+    if ($EmailConfig.SendEmail) {
+        Send-LogByMail -LogFilePath $script:LogFile `
+            -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (WUA $($UpdateResult.Outcome))" `
+            -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
+            -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
+    }
+    return $exitCode
 }
 
 # ---------------------------------------------------------------------------
@@ -955,9 +1337,9 @@ function Invoke-Initial {
         exit 1
     }
 
-    $rebootNeeded = $false
+    $updateResult = $null
     try {
-        $rebootNeeded = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
+        $updateResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
     } catch {
         Write-Log -Level Error "Windows Update nicht abgeschlossen: $_"
         Invoke-VmRestore -VmNames $allVms
@@ -970,6 +1352,11 @@ function Invoke-Initial {
         }
         exit 1
     }
+    if ($updateResult.ExitCode -ne 0) {
+        $failureExitCode = Invoke-HyperVUpdateFailure -UpdateResult $updateResult -VmNames $allVms -State $state -EmailConfig $shutdownEmailConfig -TaskName $ResumeTaskName
+        exit $failureExitCode
+    }
+    $rebootNeeded = [bool]$updateResult.RebootRequired
 
     if ($rebootNeeded) {
         $state.Phase    = 'RebootPending'
@@ -1090,9 +1477,9 @@ function Invoke-Resume {
         $restartRequired = $true
     }
     else {
-        $rebootNeeded = $false
+        $updateResult = $null
         try {
-            $rebootNeeded = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
+            $updateResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
         } catch {
             Write-Log -Level Error "Windows Update in Runde $round fehlgeschlagen: $_"
             Invoke-VmRestore -VmNames $savedVms
@@ -1105,6 +1492,11 @@ function Invoke-Resume {
             }
             exit 1
         }
+        if ($updateResult.ExitCode -ne 0) {
+            $failureExitCode = Invoke-HyperVUpdateFailure -UpdateResult $updateResult -VmNames $savedVms -State $state -EmailConfig $emailCfg -TaskName $ResumeTaskName -Round $round
+            exit $failureExitCode
+        }
+        $rebootNeeded = [bool]$updateResult.RebootRequired
 
         if ($rebootNeeded) {
             Write-Log 'Weitere Updates installiert - Neustart erforderlich.'
@@ -1201,7 +1593,11 @@ if (Test-Path -LiteralPath $script:StateFile) {
     }
 }
 
-if ($script:State -and ("$($script:State.Phase)" -eq 'RebootPending')) {
+if ($script:State -and ("$($script:State.Phase)" -eq 'UpdateTimeout')) {
+    Write-Log -Level Error 'UpdateTimeout: automatischer Lauf blockiert. WUA-Zustand, VMs und Zustandsdatei manuell pruefen.'
+    exit 4
+}
+elseif ($script:State -and ("$($script:State.Phase)" -eq 'RebootPending')) {
     Write-Log ("Wiederaufnahme nach Neustart (dokumentierte Runde: {0})." -f $script:State.Round)
     Invoke-Resume
 }
