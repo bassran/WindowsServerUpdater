@@ -1,13 +1,13 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installs Windows updates on a Hyper-V host and performs host reboots.
+    Installs allowlisted Windows updates on a Hyper-V host and performs host reboots.
 
 .DESCRIPTION
     Workflow:
       1. Saves the list of running VMs (state file under %ProgramData%\HyperVHostUpdate).
       2. Shuts down all running VMs gracefully (guest shutdown via Stop-VM; forced shutdown only with -AllowForceVmShutdown).
-      3. Installs all available Windows updates (Windows Update API, as a job with a timeout).
+      3. Installs allowlisted security and quality updates (Windows Update API, as a job with a timeout).
       4. If a reboot is required: creates a boot scheduled task that reruns this
          script after startup (resume via state file) and reboots the host.
       5. After each reboot, checks whether additional reboots are pending (e.g., due to CBS/kernel).
@@ -78,6 +78,8 @@ param(
     [switch]$AllowForceVmShutdown,
 
     [string]$UpdateFilterString = 'IsInstalled=0 and IsHidden=0',
+
+    [switch]$PreviewOnly,
 
     [string]$StateDirectory = (Join-Path $env:ProgramData 'HyperVHostUpdate'),
 
@@ -318,6 +320,149 @@ function Test-RebootPending {
     return $false
 }
 
+function Get-UpdatePropertyValue {
+    param($InputObject, [string]$Name)
+
+    if ($null -eq $InputObject) {
+        return $null
+    }
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        return $null
+    }
+    return $property.Value
+}
+
+function Get-UpdatePolicyDecision {
+    param($Update)
+
+    $title = [string](Get-UpdatePropertyValue -InputObject $Update -Name 'Title')
+    $identity = Get-UpdatePropertyValue -InputObject $Update -Name 'Identity'
+    $updateID = [string](Get-UpdatePropertyValue -InputObject $identity -Name 'UpdateID')
+    $revisionNumber = 0
+    $revisionValue = Get-UpdatePropertyValue -InputObject $identity -Name 'RevisionNumber'
+    if ($null -ne $revisionValue) {
+        try {
+            $revisionNumber = [int]$revisionValue
+        }
+        catch {
+            $revisionNumber = 0
+        }
+    }
+
+    $kbIds = @()
+    foreach ($kb in @(Get-UpdatePropertyValue -InputObject $Update -Name 'KBArticleIDs')) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$kb)) {
+            $kbIds += [string]$kb
+        }
+    }
+
+    $categoryNames = @()
+    foreach ($category in @(Get-UpdatePropertyValue -InputObject $Update -Name 'Categories')) {
+        $name = Get-UpdatePropertyValue -InputObject $category -Name 'Name'
+        if ($null -eq $name -and $category -is [string]) {
+            $name = $category
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$name)) {
+            $categoryNames += [string]$name
+        }
+    }
+    $normalizedCategories = @($categoryNames | ForEach-Object {
+        $_.Trim().ToLowerInvariant() -replace '\s+', ' '
+    })
+
+    $isBeta = $false
+    $betaValue = Get-UpdatePropertyValue -InputObject $Update -Name 'IsBeta'
+    if ($null -ne $betaValue) {
+        $isBeta = [bool]$betaValue
+    }
+
+    $previewPattern = '(?i)\b(?:preview\w*|vorabversion\w*|vorschau\w*|insider\s+preview)\b'
+    $driverPattern = '(?i)\b(?:driver|treiber)\w*\b'
+    $featurePattern = '(?i)\b(?:feature\s+update|feature\s+upgrade|feature\s+pack|funktionsupdate\w*|upgrade\w*)\b'
+    $qualityPattern = '(?i)(servicing[ -]stack|wartungs[ -]?stack|cumulative\s+update|kumulatives\s+update|quality\s+update|qualit(?:\u00e4|ae)tsupdate|monthly\s+quality|monthly\s+rollup|update\s+rollup|security\s+only\s+update|security\s+monthly|\.NET\s+Framework\b|\.NET\s+(?:Core|Desktop\s+Runtime|Runtime)\b|\.NET\s*\d|security\s+update|sicherheitsupdate|critical\s+update|kritisches\s+update)'
+
+    $isAllowed = $false
+    $reason = ''
+    $securityCategory = @($normalizedCategories | Where-Object {
+        @('security updates', 'security update', 'sicherheitsupdates', 'sicherheitsupdate', 'critical updates', 'critical update', 'kritische updates', 'kritische update', 'kritisches update') -contains $_
+    } | Select-Object -First 1)
+    $generalCategory = @($normalizedCategories | Where-Object {
+        @('updates', 'update') -contains $_
+    } | Select-Object -First 1)
+    $rollupCategory = @($normalizedCategories | Where-Object {
+        @('update rollups', 'update rollup', 'updaterollups', 'updaterollup') -contains $_
+    } | Select-Object -First 1)
+    $driverCategory = @($normalizedCategories | Where-Object {
+        @('drivers', 'driver', 'treiber') -contains $_
+    } | Select-Object -First 1)
+    $previewCategory = @($normalizedCategories | Where-Object {
+        @('preview', 'previews', 'vorabversion', 'vorschau', 'insider preview') -contains $_
+    } | Select-Object -First 1)
+    $featureCategory = @($normalizedCategories | Where-Object {
+        @('upgrades', 'upgrade', 'feature packs', 'feature pack', 'featurepacks', 'featurepack', 'feature updates', 'feature update', 'funktionsupdates', 'funktionsupdate') -contains $_
+    } | Select-Object -First 1)
+
+    if ([string]::IsNullOrWhiteSpace($title)) {
+        $reason = 'Denied: the update title is missing.'
+    }
+    elseif ($isBeta -or $previewCategory.Count -gt 0 -or $title -match $previewPattern) {
+        $reason = 'Denied: preview updates are excluded.'
+    }
+    elseif ($driverCategory.Count -gt 0 -or $title -match $driverPattern) {
+        $reason = 'Denied: drivers are excluded.'
+    }
+    elseif ($featureCategory.Count -gt 0 -or $title -match $featurePattern) {
+        $reason = 'Denied: feature upgrades and feature packs are excluded.'
+    }
+    elseif ($securityCategory.Count -gt 0) {
+        $isAllowed = $true
+        $reason = "Allowed by security/critical category '$($securityCategory[0])'."
+    }
+    elseif ($generalCategory.Count -gt 0 -or $rollupCategory.Count -gt 0) {
+        if ($title -match $qualityPattern) {
+            $isAllowed = $true
+            $reason = 'Allowed by a security, servicing-stack, cumulative-quality, rollup, or .NET title.'
+        }
+        else {
+            $reason = 'Denied: the general Updates category requires an allowlisted security/quality title.'
+        }
+    }
+    else {
+        $categoryText = if ($categoryNames.Count -gt 0) { $categoryNames -join ', ' } else { '(none)' }
+        $reason = "Denied: no allowlisted category was found ($categoryText)."
+    }
+
+    $parsedUpdateID = [guid]::Empty
+    if ($isAllowed -and (-not [guid]::TryParse($updateID, [ref]$parsedUpdateID) -or $revisionNumber -le 0)) {
+        $isAllowed = $false
+        $reason = 'Denied: a valid UpdateID and RevisionNumber are required.'
+    }
+
+    return [pscustomobject]@{
+        Title = $title
+        UpdateID = $updateID
+        RevisionNumber = $revisionNumber
+        KbIds = [string[]]$kbIds
+        CategoryNames = [string[]]$categoryNames
+        IsBeta = $isBeta
+        IsAllowed = $isAllowed
+        Reason = $reason
+    }
+}
+
+function Write-UpdatePolicyDecision {
+    param($Decision)
+
+    $categoryText = if (@($Decision.CategoryNames).Count -gt 0) { @($Decision.CategoryNames) -join ', ' } else { '(none)' }
+    if ($Decision.IsAllowed) {
+        Write-Log "ALLOW: $($Decision.Title) [$categoryText] - $($Decision.Reason)"
+    }
+    else {
+        Write-Log "SKIP: $($Decision.Title) [$categoryText] - $($Decision.Reason)"
+    }
+}
+
 function Write-UpdateState {
     [CmdletBinding(SupportsShouldProcess)]
     param($State)
@@ -544,85 +689,104 @@ function Invoke-HostRestart {
     }
 }
 
-function Invoke-WindowsUpdate {
-    [CmdletBinding(SupportsShouldProcess)]
+function Invoke-WuaUpdateJob {
     param(
         [string]$Filter,
-        [int]$TimeoutSeconds
+        [int]$TimeoutSeconds,
+        [switch]$PreviewOnly
     )
 
-    if (-not $PSCmdlet.ShouldProcess('Windows Update', "Updates suchen und installieren (Filter: $Filter)")) {
-        Write-Log 'WhatIf: Windows Update NICHT ausgefuehrt.'
-        return $false
-    }
+    $mode = if ($PreviewOnly) { 'Preview' } else { 'Install' }
+    Write-Log "Windows Update: $mode search with filter '$Filter' (Timeout: ${TimeoutSeconds}s) ..."
+    $policyInitialization = [scriptblock]::Create(@(
+        'function Get-UpdatePropertyValue {'
+        ${function:Get-UpdatePropertyValue}.ToString()
+        '}'
+        'function Get-UpdatePolicyDecision {'
+        ${function:Get-UpdatePolicyDecision}.ToString()
+        '}'
+    ) -join [Environment]::NewLine)
+    $jobArguments = @($Filter, [bool]$PreviewOnly)
 
-    Write-Log "Windows Update: Suche mit Filter '$Filter' (Timeout: ${TimeoutSeconds}s) ..."
-
-    # The WUA COM calls (Search/Download/Install) are synchronous and can
-    # block indefinitely if the WUA service hangs. They therefore run in
-    # a separate PowerShell job with a timeout. The COM objects are finally
-    # released in the job; the process cleans up everything when the job ends.
-    $job = Start-Job -Name 'HyperVHostUpdate_WUA' -ScriptBlock {
-        param($Filter)
+    $job = Start-Job -Name 'HyperVHostUpdate_WUA' -InitializationScript $policyInitialization -ScriptBlock {
+        param($Filter, [bool]$PreviewOnly)
         $ErrorActionPreference = 'Stop'
         $progressPreference = 'SilentlyContinue'
 
-        $session   = $null
-        $searcher  = $null
+        $session = $null
+        $searcher = $null
         $downloader = $null
         $installer = $null
+        $selectedUpdates = $null
         try {
-            $session  = New-Object -ComObject 'Microsoft.Update.Session'
+            $session = New-Object -ComObject 'Microsoft.Update.Session'
             $searcher = $session.CreateUpdateSearcher()
             $searcher.Online = $true
             $searchResult = $searcher.Search($Filter)
-            $updateCount  = [int]$searchResult.Updates.Count
+            $updateCount = [int]$searchResult.Updates.Count
+            $decisions = @()
+            $installedCount = 0
+            $rebootRequired = $false
 
-            if ($updateCount -eq 0) {
-                return [PSCustomObject]@{ Count = 0; RebootRequired = $false }
+            if (-not $PreviewOnly -and $updateCount -gt 0) {
+                $selectedUpdates = New-Object -ComObject 'Microsoft.Update.UpdateColl'
             }
 
-            # Download and installation require an IUpdateCollection,
-            # not the SearchResult object.
-            $updates = $searchResult.Updates
-            foreach ($update in $updates) {
-                if (-not $update.EulaAccepted) {
-                    $update.AcceptEula()
+            foreach ($update in $searchResult.Updates) {
+                $decision = Get-UpdatePolicyDecision -Update $update
+                $decisions += $decision
+                if (-not $PreviewOnly -and $decision.IsAllowed) {
+                    $selectedUpdates.Add($update) | Out-Null
                 }
             }
 
-            $downloader = $session.CreateUpdateDownloader()
-            $downloader.Updates = $updates
-            $downloadResult = $downloader.Download()
-            if ([int]$downloadResult.HResult -ne 0) {
-                $hr = [Convert]::ToString([int]$downloadResult.HResult, 16)
-                throw "Download fehlgeschlagen (HRESULT 0x$hr)"
+            $allowedCount = @($decisions | Where-Object { $_.IsAllowed }).Count
+            if (-not $PreviewOnly -and $null -ne $selectedUpdates -and [int]$selectedUpdates.Count -gt 0) {
+                foreach ($update in $selectedUpdates) {
+                    if (-not $update.EulaAccepted) {
+                        $update.AcceptEula()
+                    }
+                }
+
+                $downloader = $session.CreateUpdateDownloader()
+                $downloader.Updates = $selectedUpdates
+                $downloadResult = $downloader.Download()
+                if ([int]$downloadResult.HResult -ne 0) {
+                    $hr = [Convert]::ToString([int]$downloadResult.HResult, 16)
+                    throw "Download fehlgeschlagen (HRESULT 0x$hr)"
+                }
+
+                $installer = $session.CreateUpdateInstaller()
+                $installer.Updates = $selectedUpdates
+                $installResult = $installer.Install()
+                if ([int]$installResult.HResult -ne 0) {
+                    $hr = [Convert]::ToString([int]$installResult.HResult, 16)
+                    throw "Installation fehlgeschlagen (HRESULT 0x$hr)"
+                }
+                $installedCount = [int]$selectedUpdates.Count
+                $rebootRequired = [bool]$installResult.RebootRequired
             }
 
-            $installer = $session.CreateUpdateInstaller()
-            $installer.Updates = $updates
-            $installResult = $installer.Install()
-            if ([int]$installResult.HResult -ne 0) {
-                $hr = [Convert]::ToString([int]$installResult.HResult, 16)
-                throw "Installation fehlgeschlagen (HRESULT 0x$hr)"
-            }
-
-            return [PSCustomObject]@{
-                Count          = $updateCount
-                RebootRequired = [bool]$installResult.RebootRequired
+            return [pscustomobject]@{
+                Found = $updateCount
+                Installed = $installedCount
+                Allowed = $allowedCount
+                Decisions = @($decisions)
+                RebootRequired = $rebootRequired
+                PreviewOnly = [bool]$PreviewOnly
             }
         }
         finally {
-            # Explicitly release COM objects (dependent objects first).
-            foreach ($com in @($installer, $downloader, $searcher, $session)) {
+            foreach ($com in @($installer, $downloader, $selectedUpdates, $searcher, $session)) {
                 if ($null -ne $com) {
                     try {
                         [System.Runtime.InteropServices.Marshal]::ReleaseComObject($com) | Out-Null
-                    } catch { }
+                    }
+                    catch { }
                 }
             }
         }
-    } -ArgumentList $Filter
+    } -ArgumentList $jobArguments
 
     try {
         $done = Wait-Job -Job $job -Timeout $TimeoutSeconds
@@ -631,32 +795,73 @@ function Invoke-WindowsUpdate {
             throw "Windows Update: Timeout nach ${TimeoutSeconds}s ueberschritten."
         }
 
-        # Receive-Job throws on job errors (ErrorAction Stop), passing through
-        # the error message from the job (e.g., HRESULT).
         $result = Receive-Job -Job $job -ErrorAction Stop | Select-Object -Last 1
-
         if ($null -eq $result) {
             throw 'Windows Update: Job hat kein Ergebnis geliefert.'
         }
-
-        if ([int]$result.Count -eq 0) {
-            Write-Log 'Windows Update: 0 Updates gefunden.'
-            if (Test-RebootPending) {
-                Write-Log 'Keine neuen Updates, aber das System meldet ausstehende Neustarts.'
-                return $true
-            }
-            Write-Log 'Keine Updates, kein Neustart ausstehend.'
-            return $false
-        }
-
-        Write-Log "Windows Update: $($result.Count) Update(s) installiert."
-        if ([bool]$result.RebootRequired) {
-            Write-Log 'Windows Update meldet: Neustart erforderlich.'
-        }
-        return (([bool]$result.RebootRequired) -or (Test-RebootPending))
+        return $result
     }
     finally {
         Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-WindowsUpdate {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [string]$Filter,
+        [int]$TimeoutSeconds
+    )
+
+    if (-not $PSCmdlet.ShouldProcess('Windows Update', "Allowlisted Updates suchen und installieren (Filter: $Filter)")) {
+        Write-Log 'WhatIf: Windows Update NICHT ausgefuehrt.'
+        return $false
+    }
+
+    $result = Invoke-WuaUpdateJob -Filter $Filter -TimeoutSeconds $TimeoutSeconds
+    foreach ($decision in @($result.Decisions)) {
+        Write-UpdatePolicyDecision -Decision $decision
+    }
+
+    if ([int]$result.Found -eq 0) {
+        Write-Log 'Windows Update: 0 Updates gefunden.'
+        if (Test-RebootPending) {
+            Write-Log 'Keine neuen Updates, aber das System meldet ausstehende Neustarts.'
+            return $true
+        }
+        Write-Log 'Keine Updates, kein Neustart ausstehend.'
+        return $false
+    }
+
+    if ([int]$result.Installed -eq 0) {
+        Write-Log "Windows Update: $($result.Found) Update(s) gefunden, keine allowlisted Installation erforderlich."
+        return (Test-RebootPending)
+    }
+
+    Write-Log "Windows Update: $($result.Installed) allowlisted Update(s) von $($result.Found) installiert."
+    if ([bool]$result.RebootRequired) {
+        Write-Log 'Windows Update meldet: Neustart erforderlich.'
+    }
+    return (([bool]$result.RebootRequired) -or (Test-RebootPending))
+}
+
+function Invoke-UpdatePreview {
+    param(
+        [string]$Filter,
+        [int]$TimeoutSeconds
+    )
+
+    try {
+        $result = Invoke-WuaUpdateJob -Filter $Filter -TimeoutSeconds $TimeoutSeconds -PreviewOnly
+        foreach ($decision in @($result.Decisions)) {
+            Write-UpdatePolicyDecision -Decision $decision
+        }
+        Write-Log ("Preview completed: {0} found, {1} allowlisted, {2} excluded. No updates, reboots, VMs, tasks, state, or email were changed." -f $result.Found, $result.Allowed, ([int]$result.Found - [int]$result.Allowed))
+        return 0
+    }
+    catch {
+        Write-Log -Level Error "Update preview failed: $_"
+        return 1
     }
 }
 
@@ -943,6 +1148,11 @@ function Invoke-Resume {
 # ---------------------------------------------------------------------------
 # Start
 # ---------------------------------------------------------------------------
+
+if ($PreviewOnly) {
+    $previewExitCode = Invoke-UpdatePreview -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
+    exit $previewExitCode
+}
 
 Write-Log ("Skript-Start: {0}" -f $(if ($PSCommandPath) { $PSCommandPath } else { $script:ScriptDir }))
 Write-Log ("Skript-Ordner: {0}" -f $script:ScriptDir)
