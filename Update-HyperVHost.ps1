@@ -1,38 +1,37 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installiert Windows-Updates auf einem Hyper-V-Host und fuehrt die Host-Neustarts durch.
+    Installs Windows updates on a Hyper-V host and performs host reboots.
 
 .DESCRIPTION
-    Ablauf:
-      1. Sichert die Liste laufender VMs (Zustandsdatei unter %ProgramData%\HyperVHostUpdate).
-      2. Fahrt alle laufenden VMs kontrolliert herunter (Gast-Shutdown per Stop-VM; hartes Abschalten nur mit -AllowForceVmShutdown).
-      3. Installiert alle verfuegbaren Windows-Updates (Windows Update API, als Job mit Timeout).
-      4. Falls ein Neustart noetig ist: legt einen Boot-Scheduled-Task an, der dieses
-         Skript nach dem Start erneut ausfuehrt (Resume ueber Zustandsdatei) und startet den Host neu.
-      5. Nach jedem Neustart prueft das Skript, ob (z. B. wegen CBS/Kernel) weitere
-         Neustarts ausstehen. Erst wenn keine Neustart-Pflicht mehr besteht,
-         werden die zuvor laufenden VMs wieder gestartet und der Task entfernt.
+    Workflow:
+      1. Saves the list of running VMs (state file under %ProgramData%\HyperVHostUpdate).
+      2. Shuts down all running VMs gracefully (guest shutdown via Stop-VM; forced shutdown only with -AllowForceVmShutdown).
+      3. Installs all available Windows updates (Windows Update API, as a job with a timeout).
+      4. If a reboot is required: creates a boot scheduled task that reruns this
+         script after startup (resume via state file) and reboots the host.
+      5. After each reboot, checks whether additional reboots are pending (e.g., due to CBS/kernel).
+         Only when no reboot is pending anymore are previously running VMs restarted and the task removed.
 
     Logging:
-      Alle Aktionen (Info/Verbose/Warning/Error) werden nach
-      <Skriptordner>\Logs\Update-HyperVHost-<Zeitstempel>.log geschrieben
-      und zugleich auf die Konsole ausgegeben. -Verbose gibt die Verbose-Zeilen
-      auch auf der Konsole aus. Log-Dateien, die aelter als -LogRetentionDays
-      (Default: 14) Tage sind, werden bei jedem Start aufgeraeumt.
+      All actions (Info/Verbose/Warning/Error) are written to
+      <ScriptFolder>\Logs\Update-HyperVHost-<Timestamp>.log
+      and output to the console at the same time. -Verbose also outputs verbose lines
+      to the console. Log files older than -LogRetentionDays
+      (default: 14) days are cleaned up on every start.
 
-    Email-Benachrichtigung:
-      Mit -SendEmail wird am Ende des gesamten Laufs (Erfolg oder Fehler)
-      eine Status-Email mit der aktuellen Log-Datei als Anhang gesendet.
-      SMTP-Zugangsdaten werden wie in WindowsUpdateFull.ps1 aus den Dateien
-      mail_aes.key und mail_password.enc im Skriptordner gelesen
-      (Erstellung mit Setup-MailPassword.ps1).
+    Email notification:
+      With -SendEmail, a status email with the current log file attached is sent
+      at the end of the entire run (success or error).
+      SMTP credentials are read like in WindowsUpdateFull.ps1 from the files
+      mail_aes.key and mail_password.enc in the script folder
+      (created with Setup-MailPassword.ps1).
 
-    Rollback / Wiederaufnahme:
-      - Abbruch jederzeit moeglich; Zustandsdatei und Boot-Task erlauben automatische
-        Fortsetzung nach dem Neustart.
-      - Manuelle Beendigung: VMs manuell starten, Scheduled Task 'HyperVHostUpdateResume'
-        und Zustandsdatei unter %ProgramData%\HyperVHostUpdate loeschen.
+    Rollback / resume:
+      - Abort at any time; the state file and boot task allow automatic
+        continuation after a reboot.
+      - Manual termination: start VMs manually, delete scheduled task 'HyperVHostUpdateResume'
+        and the state file under %ProgramData%\HyperVHostUpdate.
 
 .EXAMPLE
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-HyperVHost.ps1 -WhatIf
@@ -43,29 +42,29 @@
         -SmtpTo 'admin@example.com' -SmtpUser 'sender@example.com'
 
 .NOTES
-    Korrekturfassung (Review-Runde 2):
-      - WhatIf-Schutz im Resume-Pfad: Invoke-Resume bricht bei -WhatIf fruehzeitig ab;
-        Invoke-WindowsUpdate und Write-UpdateState sind zusaetzlich per ShouldProcess
-        abgesichert (vorher wurden trotz -WhatIf Updates installiert).
-      - VM-Listen-Verlust behoben: Existiert eine Zustandsdatei aus einem abgebrochenen
-        Lauf (Phase 'Init'), werden die dort gespeicherten VMs mit den aktuell laufenden
-        vereinigt, statt die Liste mit einer leeren Running-Liste zu ueberschreiben.
-      - Test-RebootPending prueft zusaetzlich WindowsUpdate\Auto Update\RebootRequired,
-        PendingFileRenameOperations, PackagesPending und ausstehende Computername-Aenderungen.
-      - Resume-Pfad: Startup-Delay (-StartupDelaySeconds, Default 60) nach dem Boot,
-        damit WUA und Netzwerk bereit sind.
-      - Invoke-WindowsUpdate laeuft als PowerShell-Job mit Timeout (-UpdateTimeoutSeconds,
-        Default 7200), damit ein haengender WUA-Dienst das Skript nicht blockiert.
-        COM-Objekte werden im Job final freigegeben (ReleaseComObject).
-      - Resume-Scheduled-Task mit Settings (AllowStartIfOnBatteries,
+    Corrected version (review round 2):
+      - WhatIf protection in the resume path: Invoke-Resume exits early with -WhatIf;
+        Invoke-WindowsUpdate and Write-UpdateState are additionally protected by ShouldProcess
+        (previously updates were installed despite -WhatIf).
+      - Fixed VM list loss: if a state file exists from an aborted run (phase 'Init'),
+        the saved VMs are merged with currently running VMs instead of overwriting
+        the list with an empty running list.
+      - Test-RebootPending additionally checks WindowsUpdate\Auto Update\RebootRequired,
+        PendingFileRenameOperations, PackagesPending, and pending computer name changes.
+      - Resume path: startup delay (-StartupDelaySeconds, default 60) after boot
+        so that WUA and the network are ready.
+      - Invoke-WindowsUpdate runs as a PowerShell job with a timeout (-UpdateTimeoutSeconds,
+        default 7200) so that a hanging WUA service cannot block the script.
+        COM objects are finally released in the job (ReleaseComObject).
+      - Resume scheduled task with settings (AllowStartIfOnBatteries,
         DontStopIfGoingOnBatteries, ExecutionTimeLimit, MultipleInstance IgnoreNew).
-      - Write-Log schreibt Error-Level auf den Error-Stream (Write-Error -ErrorAction Continue).
-      - Log-Rotation: Dateien aelter als -LogRetentionDays (Default 14) werden aufgeraeumt.
-      - Get-ResumeTaskArguments escaped doppelte Anfuehrungszeichen in Parameterwerten.
-      - Mutex (Global\HyperVHostUpdate_Mutex) verhindert parallele Ausfuehrung.
-      - Invoke-VmShutdown unterscheidet Job-Fehler von Timeout und stoppt den Job vor
-        dem harten Abschalten (Race-Condition behoben).
-      - Email-Benachrichtigung (-SendEmail) analog zu WindowsUpdateFull.ps1.
+      - Write-Log writes Error level to the error stream (Write-Error -ErrorAction Continue).
+      - Log rotation: files older than -LogRetentionDays (default 14) are cleaned up.
+      - Get-ResumeTaskArguments escapes double quotes in parameter values.
+      - Mutex (Global\HyperVHostUpdate_Mutex) prevents parallel execution.
+      - Invoke-VmShutdown distinguishes job errors from timeouts and stops the job before
+        forced shutdown (race condition fixed).
+      - Email notification (-SendEmail) analogous to WindowsUpdateFull.ps1.
 #>
 
 [CmdletBinding(SupportsShouldProcess)]
@@ -84,9 +83,9 @@ param(
 
     [string]$ResumeTaskName = 'HyperVHostUpdateResume',
 
-    # Zielverzeichnis der Log-Dateien. Default: <Skriptordner>\Logs.
-    # Kann leer bleiben - wird unten robust aufgelöst
-    # (Fuer Fall, dass $PSScriptRoot beim Aufruf leer ist).
+    # Target directory for log files. Default: <ScriptFolder>\Logs.
+    # Can be empty - is resolved robustly below
+    # (for cases where $PSScriptRoot is empty when invoked).
     [string]$LogDirectory = '',
 
     [ValidateRange(0, 43200)]
@@ -98,7 +97,7 @@ param(
     [ValidateRange(1, 365)]
     [int]$LogRetentionDays = 14,
 
-    # --- Email-Benachrichtigung (analog WindowsUpdateFull.ps1) ---
+    # --- Email notification (analogous to WindowsUpdateFull.ps1) ---
     [switch]$SendEmail,
 
     [string]$SmtpServer = '',
@@ -116,7 +115,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # ---------------------------------------------------------------------------
-# Skript- und Log-Pfade robust auflösen
+# Resolve script and log paths robustly
 # ---------------------------------------------------------------------------
 
 $script:ScriptDir = $PSScriptRoot
@@ -154,13 +153,13 @@ function Write-Log {
         }
         Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
     } catch {
-        # Logging darf den Hauptlauf nicht abbrechen.
+        # Logging must not abort the main run.
     }
     switch ($Level) {
         'Info'    { Write-Output $line }
         'Verbose' { Write-Verbose $line }
         'Warning' { Write-Warning $line }
-        # Error-Stream, aber ohne den Lauf abzubrechen (trotz ErrorActionPreference=Stop).
+        # Error stream without aborting the run (despite ErrorActionPreference=Stop).
         'Error'   { Write-Error $line -ErrorAction Continue }
     }
 }
@@ -188,7 +187,7 @@ function Remove-OldLogs {
 }
 
 # ---------------------------------------------------------------------------
-# Email-Benachrichtigung (analog WindowsUpdateFull.ps1)
+# Email notification (analogous to WindowsUpdateFull.ps1)
 # ---------------------------------------------------------------------------
 
 function Send-LogByMail {
@@ -257,7 +256,7 @@ function Send-LogByMail {
 }
 
 # ---------------------------------------------------------------------------
-# Hilfsfunktionen
+# Helper functions
 # ---------------------------------------------------------------------------
 
 function Test-Admin {
@@ -293,7 +292,7 @@ function Test-RebootPending {
         Write-Log -Level Verbose "WindowsUpdate-Pruefung nicht moeglich: $_"
     }
 
-    # 3) Ausstehende Datei-Umbenennungen
+    # 3) Pending file rename operations
     try {
         $val = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue
         if ($val -and $val.PendingFileRenameOperations) {
@@ -304,7 +303,7 @@ function Test-RebootPending {
         Write-Log -Level Verbose "PendingFileRename-Pruefung nicht moeglich: $_"
     }
 
-    # 4) Ausstehende Computername-Aenderung
+    # 4) Pending computer name change
     try {
         $active  = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName' -Name 'ComputerName' -ErrorAction SilentlyContinue
         $pending = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -Name 'ComputerName' -ErrorAction SilentlyContinue
@@ -349,8 +348,8 @@ function Remove-UpdateState {
 function Get-SavedVmNames {
     param($State)
     $names = @()
-    # @() schuetzt vor PS5.1-ConvertFrom-Json-Verhalten: Ein Element wird
-    # sonst zum Skalar (String), der foreach dann zeichenweise iteriert.
+    # @() protects against PS5.1 ConvertFrom-Json behavior: a single element
+    # would otherwise become a scalar string that foreach iterates character by character.
     foreach ($vm in @($State.VMs)) {
         $n = [string]$vm
         if ($n -ne '') { $names += $n }
@@ -459,8 +458,8 @@ function Invoke-VmRestore {
                 Write-Log "WhatIf: VM $name NICHT gestartet."
             }
         } catch {
-            # Pro VM weitermachen: ein fehlgeschlagener Start darf die
-            # uebrigen VMs und das Cleanup nicht blockieren.
+            # Continue with the next VM: a failed start must not block
+            # the remaining VMs or cleanup.
             Write-Log -Level Warning "Starten von VM $name fehlgeschlagen ($_) - naechste VM."
             $failures += $name
         }
@@ -473,8 +472,8 @@ function Invoke-VmRestore {
 function Get-ResumeTaskArguments {
     param([string]$ScriptPath, [hashtable]$Parameters)
 
-    # Windows-Kommandozeilen-Escaping: " innerhalb eines quoteten Arguments
-    # wird als \" uebergeben, damit der Wert korrekt an powershell.exe ankommt.
+    # Windows command-line escaping: a " inside a quoted argument
+    # is passed as \" so that the value reaches powershell.exe correctly.
     $scriptPathEscaped = $ScriptPath -replace '"', '\"'
     $parts = @(
         '-NoProfile'
@@ -483,7 +482,7 @@ function Get-ResumeTaskArguments {
         ('-File "{0}"' -f $scriptPathEscaped)
     )
     foreach ($key in $Parameters.Keys) {
-        # Werte in Anfuehrungszeichen, da z. B. Filter und Pfade Leerzeichen enthalten.
+        # Enclose values in quotes because filters and paths may contain spaces.
         $value = [string]$Parameters[$key] -replace '"', '\"'
         $parts += ('-{0} "{1}"' -f $key, $value)
     }
@@ -496,8 +495,8 @@ function Add-ResumeTask {
     if ([string]::IsNullOrWhiteSpace($ScriptPath)) {
         throw 'Add-ResumeTask: Skriptpfad ist leer - Resume-Task koennte das Skript nie wieder aufrufen.'
     }
-    # Ohne Parameter-Weitergabe wuerde der Resume-Lauf Standardwerte nutzen
-    # und z. B. eine abweichende StateDirectory nicht finden.
+    # Without parameter forwarding, the resume run would use default values
+    # and might not find a custom StateDirectory, for example.
     $arguments = Get-ResumeTaskArguments -ScriptPath $ScriptPath -Parameters $Parameters
     $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
     $trigger   = New-ScheduledTaskTrigger -AtStartup
@@ -550,10 +549,10 @@ function Invoke-WindowsUpdate {
 
     Write-Log "Windows Update: Suche mit Filter '$Filter' (Timeout: ${TimeoutSeconds}s) ..."
 
-    # Die WUA-COM-Aufrufe (Search/Download/Install) sind synchron und koennen
-    # bei einem haengenden WUA-Dienst unbegrenzt blockieren. Deshalb laufen sie
-    # in einem eigenen PowerShell-Job mit Timeout. Die COM-Objekte werden im
-    # Job final freigegeben; beim Job-Ende rauemt der Prozess alles auf.
+    # The WUA COM calls (Search/Download/Install) are synchronous and can
+    # block indefinitely if the WUA service hangs. They therefore run in
+    # a separate PowerShell job with a timeout. The COM objects are finally
+    # released in the job; the process cleans up everything when the job ends.
     $job = Start-Job -Name 'HyperVHostUpdate_WUA' -ScriptBlock {
         param($Filter)
         $ErrorActionPreference = 'Stop'
@@ -574,8 +573,8 @@ function Invoke-WindowsUpdate {
                 return [PSCustomObject]@{ Count = 0; RebootRequired = $false }
             }
 
-            # Download und Installation erwarten eine IUpdateCollection,
-            # nicht das SearchResult-Objekt.
+            # Download and installation require an IUpdateCollection,
+            # not the SearchResult object.
             $updates = $searchResult.Updates
             foreach ($update in $updates) {
                 if (-not $update.EulaAccepted) {
@@ -605,7 +604,7 @@ function Invoke-WindowsUpdate {
             }
         }
         finally {
-            # COM-Objekte explizit freigeben (Reihenfolge: abhaengige zuerst).
+            # Explicitly release COM objects (dependent objects first).
             foreach ($com in @($installer, $downloader, $searcher, $session)) {
                 if ($null -ne $com) {
                     try {
@@ -623,8 +622,8 @@ function Invoke-WindowsUpdate {
             throw "Windows Update: Timeout nach ${TimeoutSeconds}s ueberschritten."
         }
 
-        # Receive-Job wirft bei Job-Fehlern (ErrorAction Stop), die Fehlermeldung
-        # aus dem Job (z.B. HRESULT) wird dabei weitergereicht.
+        # Receive-Job throws on job errors (ErrorAction Stop), passing through
+        # the error message from the job (e.g., HRESULT).
         $result = Receive-Job -Job $job -ErrorAction Stop | Select-Object -Last 1
 
         if ($null -eq $result) {
@@ -653,7 +652,7 @@ function Invoke-WindowsUpdate {
 }
 
 # ---------------------------------------------------------------------------
-# Hauptlogik
+# Main logic
 # ---------------------------------------------------------------------------
 
 function Invoke-Initial {
@@ -663,11 +662,11 @@ function Invoke-Initial {
     $running = @(Get-VM | Where-Object { $_.State -eq 'Running' } | Select-Object -ExpandProperty Name)
     Write-Log ("Aktuell laufende VMs: {0}" -f ($running -join ', '))
 
-    # Fix (Review-Runde 2): Existiert eine Zustandsdatei aus einem abgebrochenen
-    # Lauf (z.B. Phase 'Init' nach Absturz waehrend VM-Shutdown/Update), wuerde die
-    # bisherige Liste mit der jetzt leeren Running-Liste ueberschrieben und die
-    # ursprünglich laufenden VMs nie wieder gestartet. Daher: gespeicherte VMs
-    # aus einer vorhandenen Zustandsdatei mit den aktuell laufenden vereinigen.
+    # Fix (review round 2): a state file from an aborted run (e.g., phase 'Init'
+    # after a crash during VM shutdown/update) would otherwise be overwritten with
+    # the now-empty running list, and the originally running VMs would never be
+    # restarted. Therefore, merge saved VMs from an existing state file with the
+    # currently running VMs.
     $existingVms = @()
     if ($null -ne $script:State) {
         $existingVms = @(Get-SavedVmNames $script:State)
@@ -686,9 +685,9 @@ function Invoke-Initial {
         $scriptFilePath = Join-Path $script:ScriptDir 'Update-HyperVHost.ps1'
     }
 
-    # Email-Konfiguration in die State-Datei aufnehmen, damit der Resume-Lauf
-    # nach dem Neustart dieselben Einstellungen nutzt. (Uebergabe per Task-
-    # Kommandozeile ist bei [switch]-Parametern nicht zuverlaessig.)
+    # Store the email configuration in the state file so that the resume run
+    # uses the same settings after a reboot. (Passing them through the task
+    # command line is unreliable for [switch] parameters.)
     $state = [ordered]@{
         Phase      = 'Init'
         Round      = 0
@@ -760,8 +759,8 @@ function Invoke-Initial {
         $state.Phase    = 'RebootPending'
         $state.LastNote = 'Updates installiert, Neustart ausstehend'
         Write-UpdateState $state
-        # Email-Konfiguration wird ueber die State-Datei weitergereicht
-        # (siehe $state oben), nicht ueber die Task-Kommandozeile.
+        # The email configuration is passed through the state file
+        # (see $state above), not through the task command line.
         $resumeParameters = @{
             StateDirectory           = $StateDirectory
             MaxRestartRounds         = $MaxRestartRounds
@@ -790,9 +789,9 @@ function Invoke-Initial {
 }
 
 function Get-EffectiveEmailConfig {
-    # Liest die Email-Konfiguration aus der State-Datei (vom Initial-Lauf
-    # gespeichert). Faellt auf die Skript-Parameter zurueck, wenn die State-
-    # Datei keine Email-Felder enthaelt (z.B. von einer aelteren Version).
+    # Read the email configuration from the state file (saved by the initial run).
+    # Fall back to the script parameters if the state file contains no email
+    # fields (e.g., from an older version).
     param($State)
 
     $cfg = @{
@@ -833,8 +832,8 @@ function Invoke-Resume {
         $allowForceVmShutdown = [bool]$state.AllowForceVmShutdown
     }
 
-    # Fix (Review-Runde 2): WhatIf-Schutz wie in Invoke-Initial - vorher lief der
-    # Resume-Pfad bei -WhatIf ungebremst weiter (Updates wurden installiert).
+    # Fix (review round 2): WhatIf protection as in Invoke-Initial - previously,
+    # the resume path continued without restriction under -WhatIf (updates were installed).
     if (-not $PSCmdlet.ShouldProcess('Hyper-V-Host', "Resume nach Neustart (Runde $round von $($state.MaxRounds))")) {
         Write-Log 'WhatIf - Resume WUERDE Folgendes tun:'
         Write-Log ("  - Runde {0} von {1}" -f $round, $state.MaxRounds)
@@ -857,8 +856,8 @@ function Invoke-Resume {
         exit 1
     }
 
-    # Nach Boot: Warten, bis WUA-Dienst und Netzwerk bereit sind, sonst schlaegt
-    # die Update-Suche fehl.
+    # After boot: wait until the WUA service and network are ready;
+    # otherwise, the update search fails.
     if ($StartupDelaySeconds -gt 0) {
         Write-Log "Warte $StartupDelaySeconds Sekunden nach Systemstart (WUA/Netzwerk-Bereitschaft) ..."
         Start-Sleep -Seconds $StartupDelaySeconds
@@ -946,9 +945,9 @@ if (-not (Get-Module -ListAvailable -Name 'Hyper-V' | Select-Object -First 1)) {
     exit 2
 }
 
-# Einzelinstanz sicherstellen: Verhindert, dass ein manueller Start und der
-# Resume-Task (oder zwei manuelle Starts) parallel auf State-Datei und VMs
-# zugreifen. Der Mutex wird beim Prozessende automatisch freigegeben.
+# Enforce a single instance: prevents a manual start and the resume task
+# (or two manual starts) from accessing the state file and VMs in parallel.
+# The mutex is released automatically when the process ends.
 $mutex = $null
 try {
     $createdNew = $false
