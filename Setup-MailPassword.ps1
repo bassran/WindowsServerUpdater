@@ -1,17 +1,17 @@
 # ==============================================================================
 # Setup-MailPassword.ps1
-# Einmalig ausfuehren um das SMTP-Passwort AES-verschluesselt zu speichern.
-# Die erzeugten Dateien (mail_aes.key + mail_password.enc) muessen im
-# gleichen Ordner wie die Skripte liegen, die den Mailversand nutzen:
+# Run once to store the SMTP password using AES encryption.
+# The generated files (mail_aes.key + mail_password.enc) must be located in
+# the same folder as the scripts that send email:
 #   - WindowsUpdateFull.ps1
 #   - Update-HyperVHost.ps1
 #   - Test-MailVersand.ps1
-# Benoetigt Administratorrechte (fuer das Setzen der Dateiberechtigungen).
+# Requires administrator privileges (for setting file permissions).
 # ==============================================================================
 
 $ErrorActionPreference = 'Stop'
 
-# --- Admin-Pruefung ---
+# --- Admin check ---
 $identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -31,7 +31,7 @@ Write-Host "=== SMTP Passwort Setup ===" -ForegroundColor Cyan
 Write-Host "Die Dateien werden gespeichert in: $scriptDir"
 Write-Host ""
 
-# Warnung bei vorhandenen Dateien
+# Warning if files already exist
 if ((Test-Path $aesKeyFile) -or (Test-Path $encPwdFile)) {
     Write-Host "Achtung: Es existieren bereits Schlüssel-/Passwortdateien." -ForegroundColor Yellow
     $overwrite = Read-Host "Ueberschreiben? (j/n)"
@@ -41,18 +41,18 @@ if ((Test-Path $aesKeyFile) -or (Test-Path $encPwdFile)) {
     }
 }
 
-# Passwort sicher einlesen (wird nicht im Klartext angezeigt)
+# Read the password securely (not displayed in plain text)
 $securePassword = Read-Host -Prompt "SMTP-Passwort eingeben" -AsSecureString
 
 try {
-    # 256-Bit AES-Schluessel zufaellig generieren
+    # Generate a random 256-bit AES key
     $aesKey = New-Object byte[] 32
     [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($aesKey)
 
-    # Passwort mit AES-Key verschluesseln
+    # Encrypt the password with the AES key
     $encryptedPassword = $securePassword | ConvertFrom-SecureString -Key $aesKey
 
-    # Dateien speichern
+    # Save the files
     [System.IO.File]::WriteAllBytes($aesKeyFile, $aesKey)
     Set-Content -Path $encPwdFile -Value $encryptedPassword -Encoding UTF8 -ErrorAction Stop
 
@@ -63,9 +63,9 @@ try {
     Write-Host ""
     Write-Host "Hinweis: Beide Dateien sind vertraulich - Zugriff einschraenken!" -ForegroundColor Yellow
 
-    # SIDs verwenden - sprachunabhaengig (funktioniert auf DE/EN/FR/...)
+    # Use SIDs - language-independent (works on DE/EN/FR/...)
     # S-1-5-18          = SYSTEM
-    # S-1-5-32-544      = Administratoren / Administrators (built-in)
+    # S-1-5-32-544      = Administrators (built-in)
     $sidSystem = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
     $sidAdmins = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
 

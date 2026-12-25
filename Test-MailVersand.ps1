@@ -1,11 +1,11 @@
 # ==============================================================================
 # Test-MailVersand.ps1
-# Isolierter Test des SMTP-Mailversands mit ausfuehrlicher Diagnose
+# Isolated test of SMTP email delivery with detailed diagnostics
 # ==============================================================================
 
 $ErrorActionPreference = 'Stop'
 
-# --- Konfiguration (identisch zu WindowsUpdateFull.ps1 anpassen) ---
+# --- Configuration (adjust to match WindowsUpdateFull.ps1) ---
 $smtpServer = "smtp.example.com"
 $smtpPort   = 587
 $smtpFrom   = "absender@example.com"
@@ -27,7 +27,7 @@ Log "SMTP Diagnose-Tool" Cyan
 Log "================================================================" Cyan
 
 # ------------------------------------------------------------------------------
-# SCHRITT 1: Dateien pruefen
+# STEP 1: Check files
 # ------------------------------------------------------------------------------
 Log ""
 Log "[ SCHRITT 1 ] Pruefe Schlussel- und Passwortdateien..." Yellow
@@ -59,7 +59,7 @@ if (Test-Path $encPwdFile) {
 }
 
 # ------------------------------------------------------------------------------
-# SCHRITT 2: Passwort entschluesseln
+# STEP 2: Decrypt password
 # ------------------------------------------------------------------------------
 Log ""
 Log "[ SCHRITT 2 ] Entschluessele Passwort..." Yellow
@@ -77,7 +77,7 @@ catch {
 }
 
 # ------------------------------------------------------------------------------
-# SCHRITT 3: DNS-Aufloesung des SMTP-Servers
+# STEP 3: Resolve the SMTP server DNS name
 # ------------------------------------------------------------------------------
 Log ""
 Log ("[ SCHRITT 3 ] DNS-Aufloesung fuer: " + $smtpServer) Yellow
@@ -95,7 +95,7 @@ catch {
 }
 
 # ------------------------------------------------------------------------------
-# SCHRITT 4: TCP-Verbindung auf SMTP-Port testen
+# STEP 4: Test the TCP connection to the SMTP port
 # ------------------------------------------------------------------------------
 Log ""
 Log ("[ SCHRITT 4 ] TCP-Verbindungstest auf Port " + $smtpPort + "...") Yellow
@@ -123,7 +123,7 @@ catch {
 }
 
 # ------------------------------------------------------------------------------
-# SCHRITT 5: Testmail senden mit ausfuehrlicher Fehlerausgabe
+# STEP 5: Send a test email with detailed error output
 # ------------------------------------------------------------------------------
 Log ""
 Log "[ SCHRITT 5 ] Sende Testmail..." Yellow
@@ -152,7 +152,7 @@ catch {
     Log ("  FEHLER beim Senden: " + $errMsg) Red
     Log "" White
 
-    # Hilfreiche Hinweise je nach Fehlertyp
+    # Helpful guidance based on the error type
     if ($errMsg -like "*5.7*" -or $errMsg -like "*authentication*" -or $errMsg -like "*credentials*") {
         Log "  HINWEIS: Authentifizierungsfehler - Benutzername oder Passwort falsch." Yellow
         Log "           Ggf. App-Passwort benoetigt (z.B. bei Gmail, Office365)." Yellow

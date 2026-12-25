@@ -1,8 +1,8 @@
 @echo off
 :: WindowsUpdateFull_Starter.cmd
-:: Startet das WindowsUpdate-Script mit erhöhten Rechten (UAC) als Administrator
+:: Starts the WindowsUpdate script with elevated (UAC) administrator privileges
 
-:: Prüfen ob bereits als Admin
+:: Check whether the script is already running as administrator
 net session >nul 2>&1
 if %errorLevel% == 0 (
     goto :run
