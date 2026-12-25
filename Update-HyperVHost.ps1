@@ -5,11 +5,10 @@
 
 .DESCRIPTION
     Workflow:
-      1. Saves the list of running VMs (state file under %ProgramData%\HyperVHostUpdate).
-      2. Shuts down all running VMs gracefully (guest shutdown via Stop-VM; forced shutdown only with -AllowForceVmShutdown).
-      3. Installs allowlisted security and quality updates (Windows Update API, as a job with a timeout).
-      4. If a reboot is required: creates a boot scheduled task that reruns this
-         script after startup (resume via state file) and reboots the host.
+      1. Saves the list of running VMs and downloads selected updates while the VMs are still running.
+      2. Creates the state file and boot scheduled task before the first VM shutdown.
+      3. Shuts down all running VMs gracefully and in parallel (forced shutdown only with -AllowForceVmShutdown).
+      4. Installs only the previously downloaded update IDs (Windows Update API, as a job with a timeout).
       5. After each reboot, checks whether additional reboots are pending (e.g., due to CBS/kernel).
          Only when no reboot is pending anymore are previously running VMs restarted and the task removed.
 
@@ -515,67 +514,90 @@ function Invoke-VmShutdown {
     }
     Write-Log ("Laufende VMs: {0}" -f ($running -join ', '))
 
+    $operations = @()
     foreach ($name in $running) {
         $operation = 'VM kontrolliert stoppen (Gast-Shutdown)'
         if ($AllowForceVmShutdown) {
             $operation += '; bei Timeout oder Fehler hart abschalten'
         }
         if (-not $PSCmdlet.ShouldProcess($name, $operation)) {
-            Write-Log "WhatIf: VM $name NICHT gestoppt."
-            continue
+            throw "Kontrolliertes Stoppen von $name wurde nicht bestaetigt."
         }
 
         $job = $null
-        $shutdownSucceeded = $false
-        $shutdownReason = ''
+        $reason = ''
         try {
             $job = Stop-VM -Name $name -AsJob -ErrorAction Stop
-            $done = Wait-Job -Job $job -Timeout $TimeoutSeconds
-            if ($done -and $job.State -eq 'Completed') {
-                $shutdownSucceeded = $true
-            }
-            elseif (-not $done) {
-                $shutdownReason = "Timeout beim Stoppen von $name nach $TimeoutSeconds Sekunden"
-            }
-            else {
-                $shutdownReason = "Stoppen von $name fehlgeschlagen (Job-Status: $($job.State))"
-            }
         }
         catch {
-            $shutdownReason = "Elegantes Stoppen von $name fehlgeschlagen ($_)"
+            $reason = "Elegantes Stoppen von $name fehlgeschlagen ($_)"
         }
+        $operations += [pscustomobject]@{
+            Name = $name
+            Job = $job
+            Reason = $reason
+            Succeeded = $false
+        }
+    }
 
-        if ($null -ne $job) {
-            if (-not $shutdownSucceeded) {
-                Stop-Job -Job $job -ErrorAction SilentlyContinue
+    $jobs = @($operations | Where-Object { $null -ne $_.Job } | Select-Object -ExpandProperty Job)
+    if ($jobs.Count -gt 0) {
+        Wait-Job -Job $jobs -Timeout $TimeoutSeconds -ErrorAction SilentlyContinue | Out-Null
+    }
+
+    foreach ($operation in $operations) {
+        $vm = Get-VM -Name $operation.Name -ErrorAction SilentlyContinue
+        if ($null -ne $vm -and $vm.State -eq 'Off') {
+            $operation.Succeeded = $true
+            $operation.Reason = ''
+            Write-Log "VM $($operation.Name) wurde elegant gestoppt."
+        }
+        elseif ([string]::IsNullOrWhiteSpace($operation.Reason)) {
+            if ($null -eq $vm) {
+                $operation.Reason = "VM $($operation.Name) wurde beim Pruefen nicht gefunden"
             }
-            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            elseif ($null -ne $operation.Job -and $operation.Job.State -eq 'Running') {
+                $operation.Reason = "Timeout beim Stoppen von $($operation.Name) nach $TimeoutSeconds Sekunden (VM-Status: $($vm.State))"
+            }
+            else {
+                $jobState = if ($null -eq $operation.Job) { 'nicht gestartet' } else { $operation.Job.State }
+                $operation.Reason = "Stoppen von $($operation.Name) fehlgeschlagen (Job-Status: $jobState, VM-Status: $($vm.State))"
+            }
         }
 
-        if ($shutdownSucceeded) {
-            Write-Log "VM $name wurde elegant gestoppt."
-            continue
+        if ($null -ne $operation.Job) {
+            if ($operation.Job.State -ne 'Completed') {
+                Stop-Job -Job $operation.Job -ErrorAction SilentlyContinue
+            }
+            Remove-Job -Job $operation.Job -Force -ErrorAction SilentlyContinue
         }
+    }
 
-        if ($AllowForceVmShutdown) {
-            Write-Log -Level Warning "$shutdownReason - erzwinge Abschaltung."
-            if (-not $PSCmdlet.ShouldProcess($name, 'VM hart stoppen')) {
-                throw "Erzwungenes Abschalten von $name wurde nicht bestaetigt."
+    $failures = @($operations | Where-Object { -not $_.Succeeded })
+    if ($failures.Count -eq 0) {
+        return
+    }
+
+    if ($AllowForceVmShutdown) {
+        foreach ($operation in $failures) {
+            Write-Log -Level Warning "$($operation.Reason) - erzwinge Abschaltung."
+            if (-not $PSCmdlet.ShouldProcess($operation.Name, 'VM hart stoppen')) {
+                throw "Erzwungenes Abschalten von $($operation.Name) wurde nicht bestaetigt."
             }
             if ($null -ne $EmailConfig -and $EmailConfig.SendEmail) {
                 Send-LogByMail -LogFilePath $script:LogFile `
-                    -Subject "WARNING $env:COMPUTERNAME Hyper-V Update (VM $name wird hart abgeschaltet)" `
+                    -Subject "WARNING $env:COMPUTERNAME Hyper-V Update (VM $($operation.Name) wird hart abgeschaltet)" `
                     -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
                     -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
             }
-            Stop-VM -Name $name -TurnOff -Force -ErrorAction Stop -Confirm:$false
-            Write-Log "VM $name wurde hart gestoppt."
-            continue
+            Stop-VM -Name $operation.Name -TurnOff -Force -ErrorAction Stop -Confirm:$false
+            Write-Log "VM $($operation.Name) wurde hart gestoppt."
         }
-
-        Write-Log -Level Error "$shutdownReason - Update-Prozess wird abgebrochen."
-        throw "$shutdownReason. Erzwungenes Abschalten ist deaktiviert; Update-Prozess abgebrochen."
+        return
     }
+
+    Write-Log -Level Error "$($failures[0].Reason) - Update-Prozess wird abgebrochen."
+    throw "$($failures[0].Reason). Erzwungenes Abschalten ist deaktiviert; Recovery-State bleibt erhalten."
 }
 
 function Invoke-VmRestore {
@@ -675,6 +697,62 @@ function Invoke-HostRestart {
         Restart-Computer -Force
     } else {
         Write-Log 'WhatIf: Host-Neustart NICHT ausgefuehrt.'
+    }
+}
+
+function Register-HyperVResumeTask {
+    param([string]$TaskName, [string]$ScriptPath)
+
+    $parameters = @{
+        StateDirectory           = $StateDirectory
+        MaxRestartRounds         = $MaxRestartRounds
+        VmShutdownTimeoutSeconds = $VmShutdownTimeoutSeconds
+        UpdateFilterString       = $UpdateFilterString
+        ResumeTaskName           = $ResumeTaskName
+        LogDirectory             = $LogDirectory
+        UpdateTimeoutSeconds     = $UpdateTimeoutSeconds
+        StartupDelaySeconds      = $StartupDelaySeconds
+        LogRetentionDays         = $LogRetentionDays
+    }
+    Add-ResumeTask -TaskName $TaskName -ScriptPath $ScriptPath -Parameters $parameters
+}
+
+function Invoke-HyperVCleanup {
+    param(
+        [string[]]$VmNames = @(),
+        [string]$TaskName,
+        [hashtable]$EmailConfig,
+        [string]$Subject,
+        [switch]$RestoreVms
+    )
+
+    if ($RestoreVms) {
+        Invoke-VmRestore -VmNames $VmNames
+    }
+    $taskRemoved = $false
+    try {
+        Remove-ResumeTask -TaskName $TaskName
+        $taskRemoved = $true
+    }
+    catch {
+        Write-Log -Level Warning "Resume-Task konnte nicht entfernt werden: $_"
+    }
+    if ($taskRemoved) {
+        try {
+            Remove-UpdateState
+        }
+        catch {
+            Write-Log -Level Warning "Zustandsdatei konnte nicht entfernt werden: $_"
+        }
+    }
+    else {
+        Write-Log -Level Warning 'Zustandsdatei bleibt erhalten, damit ein verbleibender Resume-Task nicht als Initial-Lauf startet.'
+    }
+    if ($EmailConfig.SendEmail) {
+        Send-LogByMail -LogFilePath $script:LogFile `
+            -Subject $Subject `
+            -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
+            -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
     }
 }
 
@@ -833,6 +911,7 @@ function New-WuaUpdateResult {
         Found = 0
         Allowed = 0
         Selected = 0
+        SelectedUpdateIds = @()
         Downloaded = 0
         Installed = 0
         Failed = 0
@@ -900,10 +979,12 @@ function Invoke-WuaUpdateJob {
     param(
         [string]$Filter,
         [int]$TimeoutSeconds,
-        [switch]$PreviewOnly
+        [switch]$PreviewOnly,
+        [switch]$DownloadOnly,
+        [string[]]$RequiredUpdateIds = @()
     )
 
-    $mode = if ($PreviewOnly) { 'Preview' } else { 'Install' }
+    $mode = if ($PreviewOnly) { 'Preview' } elseif ($DownloadOnly) { 'Download' } else { 'Install' }
     Write-Log -Level Info -Message "Windows Update: $mode search with filter '$Filter' (Timeout: ${TimeoutSeconds}s) ..."
     $policyInitialization = [scriptblock]::Create(@(
         'function Get-UpdatePropertyValue {'
@@ -922,10 +1003,11 @@ function Invoke-WuaUpdateJob {
         ${function:New-WuaUpdateResult}.ToString()
         '}'
     ) -join [Environment]::NewLine)
-    $jobArguments = @($Filter, [bool]$PreviewOnly)
+    $jobArguments = @($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, ($RequiredUpdateIds -join ','))
 
     $job = Start-Job -Name 'HyperVHostUpdate_WUA' -InitializationScript $policyInitialization -ScriptBlock {
-        param($Filter, [bool]$PreviewOnly)
+        param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, [string]$RequiredUpdateIdsText)
+        $requiredUpdateIds = @($RequiredUpdateIdsText -split ',' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         $ErrorActionPreference = 'Stop'
         $progressPreference = 'SilentlyContinue'
 
@@ -970,7 +1052,8 @@ function Invoke-WuaUpdateJob {
             foreach ($update in $searchResult.Updates) {
                 $decision = Get-UpdatePolicyDecision -Update $update
                 $result.Decisions += $decision
-                if (-not $PreviewOnly -and $decision.IsAllowed) {
+                if (-not $PreviewOnly -and $decision.IsAllowed -and
+                    ($requiredUpdateIds.Count -eq 0 -or $requiredUpdateIds -contains $decision.UpdateID)) {
                     $selectedUpdates.Add($update) | Out-Null
                     $selectedMetadata += $decision
                 }
@@ -978,6 +1061,17 @@ function Invoke-WuaUpdateJob {
 
             $result.Allowed = @($result.Decisions | Where-Object { $_.IsAllowed }).Count
             $result.Selected = @($selectedMetadata).Count
+            $result.SelectedUpdateIds = @($selectedMetadata | ForEach-Object { $_.UpdateID })
+            if ($requiredUpdateIds.Count -gt 0) {
+                $selectedIds = @($result.SelectedUpdateIds)
+                $missingUpdateIds = @($requiredUpdateIds | Where-Object { $selectedIds -notcontains $_ })
+                if ($missingUpdateIds.Count -gt 0) {
+                    $result.Outcome = 'Unknown'
+                    $result.ExitCode = 3
+                    $result.Message = "Install: previously downloaded updates are no longer available: $($missingUpdateIds -join ', ')"
+                    return $result
+                }
+            }
             if ($PreviewOnly -or $result.Selected -eq 0) {
                 $result.Outcome = 'Succeeded'
                 $result.ExitCode = 0
@@ -1040,6 +1134,12 @@ function Invoke-WuaUpdateJob {
             if ($downloadOutcome.ExitCode -ne 0) {
                 $result.Outcome = $downloadOutcome.Outcome
                 $result.ExitCode = $downloadOutcome.ExitCode
+                $result.Message = "Download: $($downloadOutcome.Reason)"
+                return $result
+            }
+            if ($DownloadOnly) {
+                $result.Outcome = 'Succeeded'
+                $result.ExitCode = 0
                 $result.Message = "Download: $($downloadOutcome.Reason)"
                 return $result
             }
@@ -1129,10 +1229,13 @@ function Invoke-WindowsUpdate {
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [string]$Filter,
-        [int]$TimeoutSeconds
+        [int]$TimeoutSeconds,
+        [switch]$DownloadOnly,
+        [string[]]$RequiredUpdateIds = @()
     )
 
-    if (-not $PSCmdlet.ShouldProcess('Windows Update', "Allowlisted Updates suchen und installieren (Filter: $Filter)")) {
+    $operation = if ($DownloadOnly) { 'Allowlisted Updates suchen und herunterladen' } else { 'Heruntergeladene Updates installieren' }
+    if (-not $PSCmdlet.ShouldProcess('Windows Update', "$operation (Filter: $Filter)")) {
         Write-Log -Level Info -Message 'WhatIf: Windows Update NICHT ausgefuehrt.'
         $whatIfResult = New-WuaUpdateResult
         $whatIfResult.Outcome = 'WhatIf'
@@ -1141,7 +1244,7 @@ function Invoke-WindowsUpdate {
         return $whatIfResult
     }
 
-    $updateResult = Invoke-WuaUpdateJob -Filter $Filter -TimeoutSeconds $TimeoutSeconds
+    $updateResult = Invoke-WuaUpdateJob -Filter $Filter -TimeoutSeconds $TimeoutSeconds -DownloadOnly:$DownloadOnly -RequiredUpdateIds $RequiredUpdateIds
     foreach ($decision in @($updateResult.Decisions)) {
         Write-UpdatePolicyDecision -Decision $decision
     }
@@ -1153,7 +1256,10 @@ function Invoke-WindowsUpdate {
     }
 
     if ($updateResult.ExitCode -eq 0) {
-        if ([int]$updateResult.Found -eq 0) {
+        if ($DownloadOnly) {
+            Write-Log -Level Info -Message "Windows Update: $($updateResult.Downloaded) von $($updateResult.Selected) ausgewählten Updates heruntergeladen."
+        }
+        elseif ([int]$updateResult.Found -eq 0) {
             Write-Log -Level Info -Message 'Windows Update: 0 Updates gefunden.'
         }
         elseif ([int]$updateResult.Selected -eq 0) {
@@ -1254,22 +1360,8 @@ function Invoke-Initial {
     param()
 
     $running = @(Get-VM | Where-Object { $_.State -eq 'Running' } | Select-Object -ExpandProperty Name)
-    Write-Log ("Aktuell laufende VMs: {0}" -f ($running -join ', '))
-
-    # Fix (review round 2): a state file from an aborted run (e.g., phase 'Init'
-    # after a crash during VM shutdown/update) would otherwise be overwritten with
-    # the now-empty running list, and the originally running VMs would never be
-    # restarted. Therefore, merge saved VMs from an existing state file with the
-    # currently running VMs.
-    $existingVms = @()
-    if ($null -ne $script:State) {
-        $existingVms = @(Get-SavedVmNames $script:State)
-        if ($existingVms.Count -gt 0) {
-            Write-Log -Level Warning ("Vorhandene Zustandsdatei (Phase={0}, Runde={1}) - uebernehme {2} gespeicherte VM(s): {3}" -f `
-                $script:State.Phase, $script:State.Round, $existingVms.Count, ($existingVms -join ', '))
-        }
-    }
-    $allVms = @(($running + $existingVms) | Select-Object -Unique)
+    $allVms = @($running | Select-Object -Unique)
+    Write-Log ("Aktuell laufende VMs: {0}" -f ($allVms -join ', '))
 
     $scriptFilePath = $PSCommandPath
     if ([string]::IsNullOrWhiteSpace($scriptFilePath) -and $MyInvocation -and $MyInvocation.MyCommand -and $MyInvocation.MyCommand.Path) {
@@ -1279,15 +1371,13 @@ function Invoke-Initial {
         $scriptFilePath = Join-Path $script:ScriptDir 'Update-HyperVHost.ps1'
     }
 
-    # Store the email configuration in the state file so that the resume run
-    # uses the same settings after a reboot. (Passing them through the task
-    # command line is unreliable for [switch] parameters.)
     $state = [ordered]@{
         Phase      = 'Init'
         Round      = 0
         MaxRounds  = $MaxRestartRounds
         AllowForceVmShutdown = [bool]$AllowForceVmShutdown
         VMs        = @($allVms)
+        UpdateIds  = @()
         ScriptPath = $scriptFilePath
         StartTime  = (Get-Date).ToUniversalTime().ToString('o')
         LogFile    = $script:LogFile
@@ -1299,19 +1389,7 @@ function Invoke-Initial {
         SmtpTo     = $SmtpTo
         SmtpUser   = $SmtpUser
     }
-
-    if (-not $PSCmdlet.ShouldProcess('Hyper-V-Host', 'VMs stoppen und Windows Updates installieren')) {
-        Write-Log 'WhatIf - Folgendes WUERDE geaendert:'
-        Write-Log ("  - {0} VM(s) gestoppt: {1}" -f $allVms.Count, ($allVms -join ', '))
-        Write-Log '  - verfuegbare Windows Updates installiert'
-        Write-Log ("  - Host neu gestartet (bis zu {0} Nachneustarts)" -f $MaxRestartRounds)
-        Write-Log ("  - danach VMs wieder gestartet: {0}" -f ($allVms -join ', '))
-        Write-Log ("  - Logdatei: {0}" -f $script:LogFile)
-        exit 0
-    }
-
-    Write-UpdateState $state
-    $shutdownEmailConfig = @{
+    $emailConfig = @{
         SendEmail  = [bool]$SendEmail
         SmtpServer = $SmtpServer
         SmtpPort   = $SmtpPort
@@ -1319,74 +1397,105 @@ function Invoke-Initial {
         SmtpTo     = $SmtpTo
         SmtpUser   = $SmtpUser
     }
+
+    if (-not $PSCmdlet.ShouldProcess('Hyper-V-Host', 'Updates herunterladen, VMs stoppen und Downloads installieren')) {
+        Write-Log 'WhatIf - Folgendes WUERDE geaendert:'
+        Write-Log ("  - Updates suchen und herunterladen, bevor {0} VM(s) gestoppt werden: {1}" -f $allVms.Count, ($allVms -join ', '))
+        Write-Log ("  - Host neu starten (bis zu {0} Nachneustarts)" -f $MaxRestartRounds)
+        Write-Log ("  - danach VMs wieder starten: {0}" -f ($allVms -join ', '))
+        Write-Log ("  - Logdatei: {0}" -f $script:LogFile)
+        return 0
+    }
+
+    Write-UpdateState $state
+    $downloadResult = $null
     try {
-        Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds -AllowForceVmShutdown:$AllowForceVmShutdown -EmailConfig $shutdownEmailConfig
+        $downloadResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds -DownloadOnly
     }
     catch {
-        Write-Log -Level Error "VM-Shutdown nicht abgeschlossen: $_"
-        Invoke-VmRestore -VmNames $allVms
-        Remove-ResumeTask -TaskName $ResumeTaskName
-        Remove-UpdateState
-        if ($SendEmail) {
-            Send-LogByMail -LogFilePath $script:LogFile `
-                -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown fehlgeschlagen)" `
-                -SmtpServer $SmtpServer -SmtpPort $SmtpPort -SmtpFrom $SmtpFrom -SmtpTo $SmtpTo -SmtpUser $SmtpUser
-        }
-        exit 1
+        Write-Log -Level Error "Windows Update Download nicht abgeschlossen: $_"
+        Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Download fehlgeschlagen)"
+        return 1
+    }
+    if ($downloadResult.ExitCode -ne 0) {
+        $failureExitCode = Invoke-HyperVUpdateFailure -UpdateResult $downloadResult -VmNames $allVms -State $state -EmailConfig $emailConfig -TaskName $ResumeTaskName
+        return $failureExitCode
     }
 
-    $updateResult = $null
+    $state.UpdateIds = @($downloadResult.SelectedUpdateIds)
+    if ($state.UpdateIds.Count -eq 0 -and -not [bool]$downloadResult.RebootRequired) {
+        Write-Log 'Keine Installation und kein Neustart erforderlich - VMs bleiben laufen.'
+        Invoke-HyperVCleanup -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "OK $env:COMPUTERNAME Hyper-V Update (keine Aktion erforderlich)"
+        return 0
+    }
+
+    $state.Phase = 'ReadyToInstall'
+    $state.LastNote = 'Downloads abgeschlossen, Resume-Task wird angelegt'
+    Write-UpdateState $state
     try {
-        $updateResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
-    } catch {
-        Write-Log -Level Error "Windows Update nicht abgeschlossen: $_"
-        Invoke-VmRestore -VmNames $allVms
-        Remove-ResumeTask -TaskName $ResumeTaskName
-        Remove-UpdateState
-        if ($SendEmail) {
-            Send-LogByMail -LogFilePath $script:LogFile `
-                -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Windows Update fehlgeschlagen)" `
-                -SmtpServer $SmtpServer -SmtpPort $SmtpPort -SmtpFrom $SmtpFrom -SmtpTo $SmtpTo -SmtpUser $SmtpUser
-        }
-        exit 1
+        Register-HyperVResumeTask -TaskName $ResumeTaskName -ScriptPath $scriptFilePath
     }
-    if ($updateResult.ExitCode -ne 0) {
-        $failureExitCode = Invoke-HyperVUpdateFailure -UpdateResult $updateResult -VmNames $allVms -State $state -EmailConfig $shutdownEmailConfig -TaskName $ResumeTaskName
-        exit $failureExitCode
+    catch {
+        Write-Log -Level Error "Resume-Task konnte nicht angelegt werden: $_"
+        Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Resume-Task fehlgeschlagen)"
+        return 1
     }
-    $rebootNeeded = [bool]$updateResult.RebootRequired
 
-    if ($rebootNeeded) {
-        $state.Phase    = 'RebootPending'
+    $state.Phase = 'VmShutdown'
+    $state.LastNote = 'Resume-Task aktiv, VMs werden gestoppt'
+    Write-UpdateState $state
+    try {
+        Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds -AllowForceVmShutdown:$AllowForceVmShutdown -EmailConfig $emailConfig
+    }
+    catch {
+        Write-Log -Level Error "VM-Shutdown nicht abgeschlossen: $_. Resume-Task und Zustand bleiben fuer die Wiederherstellung erhalten."
+        if ($emailConfig.SendEmail) {
+            Send-LogByMail -LogFilePath $script:LogFile `
+                -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown unsicher)" `
+                -SmtpServer $emailConfig.SmtpServer -SmtpPort $emailConfig.SmtpPort `
+                -SmtpFrom $emailConfig.SmtpFrom -SmtpTo $emailConfig.SmtpTo -SmtpUser $emailConfig.SmtpUser
+        }
+        return 1
+    }
+
+    $state.Phase = 'Install'
+    $state.LastNote = 'VMs gestoppt, Downloads werden installiert'
+    Write-UpdateState $state
+    $updateResult = $downloadResult
+    if ($state.UpdateIds.Count -gt 0) {
+        try {
+            $updateResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds -RequiredUpdateIds $state.UpdateIds
+        }
+        catch {
+            Write-Log -Level Error "Windows Update Installation nicht abgeschlossen: $_"
+            Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Installation fehlgeschlagen)"
+            return 1
+        }
+        if ($updateResult.ExitCode -ne 0) {
+            $failureExitCode = Invoke-HyperVUpdateFailure -UpdateResult $updateResult -VmNames $allVms -State $state -EmailConfig $emailConfig -TaskName $ResumeTaskName
+            return $failureExitCode
+        }
+    }
+
+    if ([bool]$updateResult.RebootRequired) {
+        $state.Phase = 'RebootPending'
+        $state.UpdateIds = @()
         $state.LastNote = 'Updates installiert, Neustart ausstehend'
         Write-UpdateState $state
-        # The email configuration is passed through the state file
-        # (see $state above), not through the task command line.
-        $resumeParameters = @{
-            StateDirectory           = $StateDirectory
-            MaxRestartRounds         = $MaxRestartRounds
-            VmShutdownTimeoutSeconds = $VmShutdownTimeoutSeconds
-            UpdateFilterString       = $UpdateFilterString
-            ResumeTaskName           = $ResumeTaskName
-            LogDirectory             = $LogDirectory
-            UpdateTimeoutSeconds     = $UpdateTimeoutSeconds
-            StartupDelaySeconds      = $StartupDelaySeconds
-            LogRetentionDays         = $LogRetentionDays
+        try {
+            Invoke-HostRestart
         }
-        Add-ResumeTask -TaskName $ResumeTaskName -ScriptPath $scriptFilePath -Parameters $resumeParameters
-        Invoke-HostRestart
-        exit 0
+        catch {
+            Write-Log -Level Error "Host-Neustart nicht abgeschlossen: $_"
+            Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Host-Neustart fehlgeschlagen)"
+            return 1
+        }
+        return 0
     }
 
-    Invoke-VmRestore -VmNames $allVms
-    Remove-UpdateState
-    Write-Log 'Kein Neustart erforderlich - fertig.'
-    if ($SendEmail) {
-        Send-LogByMail -LogFilePath $script:LogFile `
-            -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen" `
-            -SmtpServer $SmtpServer -SmtpPort $SmtpPort -SmtpFrom $SmtpFrom -SmtpTo $SmtpTo -SmtpUser $SmtpUser
-    }
-    exit 0
+    Write-Log 'Installation abgeschlossen, kein Neustart erforderlich - VMs werden wieder gestartet.'
+    Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen"
+    return 0
 }
 
 function Get-EffectiveEmailConfig {
@@ -1420,12 +1529,32 @@ function Get-EffectiveEmailConfig {
     return $cfg
 }
 
+function Invoke-Recovery {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    $state = $script:State
+    $savedVms = @(Get-SavedVmNames $state)
+    $emailCfg = Get-EffectiveEmailConfig -State $state
+    $phase = [string]$state.Phase
+
+    if (-not $PSCmdlet.ShouldProcess('Hyper-V-Host', "Wiederherstellung nach abgebrochenem Lauf in Phase $phase")) {
+        Write-Log "WhatIf - Recovery in Phase $phase WUERDE $($savedVms.Count) VM(s) starten und Task/State entfernen."
+        return 0
+    }
+
+    Write-Log -Level Error "Update-Lauf in Phase $phase wurde abgebrochen - gespeicherte VMs werden wieder gestartet."
+    Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Recovery aus Phase $phase)"
+    return 1
+}
+
 function Invoke-Resume {
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
-    $state    = $script:State
-    $round    = [int]$state.Round + 1
+    $state = $script:State
+    $statePhase = [string]$state.Phase
+    $round = [int]$state.Round + 1
     $savedVms = @(Get-SavedVmNames $state)
     $emailCfg = Get-EffectiveEmailConfig -State $state
     $allowForceVmShutdown = [bool]$AllowForceVmShutdown
@@ -1433,41 +1562,35 @@ function Invoke-Resume {
         $allowForceVmShutdown = [bool]$state.AllowForceVmShutdown
     }
 
-    # Fix (review round 2): WhatIf protection as in Invoke-Initial - previously,
-    # the resume path continued without restriction under -WhatIf (updates were installed).
     if (-not $PSCmdlet.ShouldProcess('Hyper-V-Host', "Resume nach Neustart (Runde $round von $($state.MaxRounds))")) {
         Write-Log 'WhatIf - Resume WUERDE Folgendes tun:'
         Write-Log ("  - Runde {0} von {1}" -f $round, $state.MaxRounds)
         Write-Log ("  - gespeicherte VMs: {0}" -f ($savedVms -join ', '))
         Write-Log '  - pruefen ob weitere Neustarts noetig sind, ggf. Updates installieren und neu starten'
         Write-Log ("  - danach VMs wieder starten: {0}" -f ($savedVms -join ', '))
-        exit 0
+        return 0
     }
 
     if ($round -gt [int]$state.MaxRounds) {
         Write-Log -Level Error ("Maximale Anzahl Neustarts ({0}) ueberschritten - Abbruch." -f $state.MaxRounds)
-        Invoke-VmRestore -VmNames $savedVms
-        Remove-ResumeTask -TaskName $ResumeTaskName
-        Remove-UpdateState
-        if ($emailCfg.SendEmail) {
-            Send-LogByMail -LogFilePath $script:LogFile `
-                -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (MaxRestartRounds ueberschritten)" `
-                -SmtpServer $emailCfg.SmtpServer -SmtpPort $emailCfg.SmtpPort -SmtpFrom $emailCfg.SmtpFrom -SmtpTo $emailCfg.SmtpTo -SmtpUser $emailCfg.SmtpUser
-        }
-        exit 1
+        Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (MaxRestartRounds ueberschritten)"
+        return 1
     }
 
-    # After boot: wait until the WUA service and network are ready;
-    # otherwise, the update search fails.
     if ($StartupDelaySeconds -gt 0) {
         Write-Log "Warte $StartupDelaySeconds Sekunden nach Systemstart (WUA/Netzwerk-Bereitschaft) ..."
         Start-Sleep -Seconds $StartupDelaySeconds
     }
 
-    $state.Round    = $round
+    $state.Round = $round
     $state.LastNote = 'Wiederaufnahme nach Neustart'
     Write-UpdateState $state
-    Write-Log ("Wiederaufnahme nach Neustart - Runde {0} von {1}." -f $round, $state.MaxRounds)
+    Write-Log ("Wiederaufnahme nach Neustart - Runde {0} von {1}" -f $round, $state.MaxRounds)
+
+    $requiredUpdateIds = @()
+    if ($statePhase -eq 'Install' -and $null -ne $state.PSObject.Properties['UpdateIds']) {
+        $requiredUpdateIds = @($state.UpdateIds | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
 
     $restartRequired = $false
     if (Test-RebootPending) {
@@ -1475,64 +1598,73 @@ function Invoke-Resume {
         $restartRequired = $true
     }
     else {
+        $state.Phase = 'Install'
+        $state.LastNote = 'Resume installiert Updates'
+        Write-UpdateState $state
         $updateResult = $null
         try {
-            $updateResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
-        } catch {
-            Write-Log -Level Error "Windows Update in Runde $round fehlgeschlagen: $_"
-            Invoke-VmRestore -VmNames $savedVms
-            Remove-ResumeTask -TaskName $ResumeTaskName
-            Remove-UpdateState
-            if ($emailCfg.SendEmail) {
-                Send-LogByMail -LogFilePath $script:LogFile `
-                    -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Update in Runde $round fehlgeschlagen)" `
-                    -SmtpServer $emailCfg.SmtpServer -SmtpPort $emailCfg.SmtpPort -SmtpFrom $emailCfg.SmtpFrom -SmtpTo $emailCfg.SmtpTo -SmtpUser $emailCfg.SmtpUser
+            if ($requiredUpdateIds.Count -gt 0) {
+                $updateResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds -RequiredUpdateIds $requiredUpdateIds
             }
-            exit 1
+            else {
+                $updateResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
+            }
+        }
+        catch {
+            Write-Log -Level Error "Windows Update in Runde $round fehlgeschlagen: $_"
+            Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Update in Runde $round fehlgeschlagen)"
+            return 1
         }
         if ($updateResult.ExitCode -ne 0) {
             $failureExitCode = Invoke-HyperVUpdateFailure -UpdateResult $updateResult -VmNames $savedVms -State $state -EmailConfig $emailCfg -TaskName $ResumeTaskName -Round $round
-            exit $failureExitCode
+            return $failureExitCode
         }
-        $rebootNeeded = [bool]$updateResult.RebootRequired
-
-        if ($rebootNeeded) {
+        if ([bool]$updateResult.RebootRequired) {
             Write-Log 'Weitere Updates installiert - Neustart erforderlich.'
             $restartRequired = $true
         }
     }
 
     if ($restartRequired) {
+        $state.Phase = 'RebootPending'
+        $state.UpdateIds = @()
+        $state.LastNote = 'Neustart ausstehend'
+        Write-UpdateState $state
         try {
             Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds -AllowForceVmShutdown:$allowForceVmShutdown -EmailConfig $emailCfg
         }
         catch {
-            Write-Log -Level Error "VM-Shutdown in Runde $round fehlgeschlagen: $_"
-            Invoke-VmRestore -VmNames $savedVms
-            Remove-ResumeTask -TaskName $ResumeTaskName
-            Remove-UpdateState
+            $state.Phase = 'VmShutdown'
+            $state.LastNote = "VM-Shutdown in Runde $round nicht abgeschlossen"
+            try {
+                Write-UpdateState $state
+            }
+            catch {
+                Write-Log -Level Warning "Recovery-Zustand konnte nicht geschrieben werden: $_"
+            }
+            Write-Log -Level Error "VM-Shutdown in Runde $round nicht abgeschlossen: $_. Resume-Task und Zustand bleiben fuer die Wiederherstellung erhalten."
             if ($emailCfg.SendEmail) {
                 Send-LogByMail -LogFilePath $script:LogFile `
-                    -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown in Runde $round fehlgeschlagen)" `
-                    -SmtpServer $emailCfg.SmtpServer -SmtpPort $emailCfg.SmtpPort -SmtpFrom $emailCfg.SmtpFrom -SmtpTo $emailCfg.SmtpTo -SmtpUser $emailCfg.SmtpUser
+                    -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown in Runde $round unsicher)" `
+                    -SmtpServer $emailCfg.SmtpServer -SmtpPort $emailCfg.SmtpPort `
+                    -SmtpFrom $emailCfg.SmtpFrom -SmtpTo $emailCfg.SmtpTo -SmtpUser $emailCfg.SmtpUser
             }
-            exit 1
+            return 1
         }
-        Invoke-HostRestart
-        exit 0
+        try {
+            Invoke-HostRestart
+        }
+        catch {
+            Write-Log -Level Error "Host-Neustart in Runde $round fehlgeschlagen: $_"
+            Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Host-Neustart in Runde $round fehlgeschlagen)"
+            return 1
+        }
+        return 0
     }
 
     Write-Log 'Alle Updates installiert, keine Neustarts ausstehend - VMs werden wieder gestartet.'
-    Invoke-VmRestore -VmNames $savedVms
-    Remove-ResumeTask -TaskName $ResumeTaskName
-    Remove-UpdateState
-    Write-Log 'Fertig.'
-    if ($emailCfg.SendEmail) {
-        Send-LogByMail -LogFilePath $script:LogFile `
-            -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen" `
-            -SmtpServer $emailCfg.SmtpServer -SmtpPort $emailCfg.SmtpPort -SmtpFrom $emailCfg.SmtpFrom -SmtpTo $emailCfg.SmtpTo -SmtpUser $emailCfg.SmtpUser
-    }
-    exit 0
+    Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1595,10 +1727,17 @@ if ($script:State -and ("$($script:State.Phase)" -eq 'UpdateTimeout')) {
     Write-Log -Level Error 'UpdateTimeout: automatischer Lauf blockiert. WUA-Zustand, VMs und Zustandsdatei manuell pruefen.'
     exit 4
 }
-elseif ($script:State -and ("$($script:State.Phase)" -eq 'RebootPending')) {
-    Write-Log ("Wiederaufnahme nach Neustart (dokumentierte Runde: {0})." -f $script:State.Round)
-    Invoke-Resume
+elseif ($script:State -and @('RebootPending', 'Install') -contains "$($script:State.Phase)") {
+    Write-Log ("Wiederaufnahme nach Neustart in Phase {0} (dokumentierte Runde: {1})." -f $script:State.Phase, $script:State.Round)
+    $exitCode = Invoke-Resume
+    exit $exitCode
+}
+elseif ($null -ne $script:State) {
+    Write-Log ("Wiederherstellung nach abgebrochenem Lauf in Phase {0}." -f $script:State.Phase)
+    $exitCode = Invoke-Recovery
+    exit $exitCode
 }
 else {
-    Invoke-Initial
+    $exitCode = Invoke-Initial
+    exit $exitCode
 }

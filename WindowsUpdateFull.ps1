@@ -756,6 +756,7 @@ function New-WuaUpdateResult {
         Found = 0
         Allowed = 0
         Selected = 0
+        SelectedUpdateIds = @()
         Downloaded = 0
         Installed = 0
         Failed = 0
@@ -823,10 +824,12 @@ function Invoke-WuaUpdateJob {
     param(
         [string]$Filter,
         [int]$TimeoutSeconds,
-        [switch]$PreviewOnly
+        [switch]$PreviewOnly,
+        [switch]$DownloadOnly,
+        [string[]]$RequiredUpdateIds = @()
     )
 
-    $mode = if ($PreviewOnly) { 'Preview' } else { 'Install' }
+    $mode = if ($PreviewOnly) { 'Preview' } elseif ($DownloadOnly) { 'Download' } else { 'Install' }
     Write-Log -Level Info -Message "Windows Update: $mode search with filter '$Filter' (Timeout: ${TimeoutSeconds}s) ..."
     $policyInitialization = [scriptblock]::Create(@(
         'function Get-UpdatePropertyValue {'
@@ -845,10 +848,11 @@ function Invoke-WuaUpdateJob {
         ${function:New-WuaUpdateResult}.ToString()
         '}'
     ) -join [Environment]::NewLine)
-    $jobArguments = @($Filter, [bool]$PreviewOnly)
+    $jobArguments = @($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, ($RequiredUpdateIds -join ','))
 
     $job = Start-Job -Name 'WindowsUpdateFull_WUA' -InitializationScript $policyInitialization -ScriptBlock {
-        param($Filter, [bool]$PreviewOnly)
+        param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, [string]$RequiredUpdateIdsText)
+        $requiredUpdateIds = @($RequiredUpdateIdsText -split ',' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         $ErrorActionPreference = 'Stop'
         $progressPreference = 'SilentlyContinue'
 
@@ -893,7 +897,8 @@ function Invoke-WuaUpdateJob {
             foreach ($update in $searchResult.Updates) {
                 $decision = Get-UpdatePolicyDecision -Update $update
                 $result.Decisions += $decision
-                if (-not $PreviewOnly -and $decision.IsAllowed) {
+                if (-not $PreviewOnly -and $decision.IsAllowed -and
+                    ($requiredUpdateIds.Count -eq 0 -or $requiredUpdateIds -contains $decision.UpdateID)) {
                     $selectedUpdates.Add($update) | Out-Null
                     $selectedMetadata += $decision
                 }
@@ -901,6 +906,17 @@ function Invoke-WuaUpdateJob {
 
             $result.Allowed = @($result.Decisions | Where-Object { $_.IsAllowed }).Count
             $result.Selected = @($selectedMetadata).Count
+            $result.SelectedUpdateIds = @($selectedMetadata | ForEach-Object { $_.UpdateID })
+            if ($requiredUpdateIds.Count -gt 0) {
+                $selectedIds = @($result.SelectedUpdateIds)
+                $missingUpdateIds = @($requiredUpdateIds | Where-Object { $selectedIds -notcontains $_ })
+                if ($missingUpdateIds.Count -gt 0) {
+                    $result.Outcome = 'Unknown'
+                    $result.ExitCode = 3
+                    $result.Message = "Install: previously downloaded updates are no longer available: $($missingUpdateIds -join ', ')"
+                    return $result
+                }
+            }
             if ($PreviewOnly -or $result.Selected -eq 0) {
                 $result.Outcome = 'Succeeded'
                 $result.ExitCode = 0
@@ -963,6 +979,12 @@ function Invoke-WuaUpdateJob {
             if ($downloadOutcome.ExitCode -ne 0) {
                 $result.Outcome = $downloadOutcome.Outcome
                 $result.ExitCode = $downloadOutcome.ExitCode
+                $result.Message = "Download: $($downloadOutcome.Reason)"
+                return $result
+            }
+            if ($DownloadOnly) {
+                $result.Outcome = 'Succeeded'
+                $result.ExitCode = 0
                 $result.Message = "Download: $($downloadOutcome.Reason)"
                 return $result
             }
