@@ -268,30 +268,19 @@ function Test-Admin {
 }
 
 function Test-RebootPending {
-    # 1) Component Based Servicing
-    try {
-        $key = Get-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing' -ErrorAction SilentlyContinue
-        if ($key -and ($key.Property -contains 'RebootPending')) {
-            Write-Log -Level Verbose 'Reboot Pending: CBS RebootPending gefunden.'
-            return $true
+    foreach ($path in @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\PackagesPending',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+    )) {
+        try {
+            if (Test-Path -LiteralPath $path -ErrorAction SilentlyContinue) {
+                Write-Log -Level Verbose "Reboot Pending: $path gefunden."
+                return $true
+            }
+        } catch {
+            Write-Log -Level Verbose "Registry-Pruefung nicht moeglich: $_"
         }
-        if ($key -and ($key.Property -contains 'PackagesPending')) {
-            Write-Log -Level Verbose 'Reboot Pending: CBS PackagesPending gefunden.'
-            return $true
-        }
-    } catch {
-        Write-Log -Level Verbose "CBS-Pruefung nicht moeglich: $_"
-    }
-
-    # 2) Windows Update / Auto Update
-    try {
-        $key = Get-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update' -ErrorAction SilentlyContinue
-        if ($key -and ($key.Property -contains 'RebootRequired')) {
-            Write-Log -Level Verbose 'Reboot Pending: WindowsUpdate Auto Update RebootRequired gefunden.'
-            return $true
-        }
-    } catch {
-        Write-Log -Level Verbose "WindowsUpdate-Pruefung nicht moeglich: $_"
     }
 
     # 3) Pending file rename operations
@@ -858,6 +847,7 @@ function New-WuaUpdateResult {
         PreviewOnly = $PreviewOnly
         SearchHResult = $null
         SearchResultCode = $null
+        SearchWarningCount = 0
         DownloadHResult = $null
         DownloadResultCode = $null
         InstallHResult = $null
@@ -952,15 +942,23 @@ function Invoke-WuaUpdateJob {
             $searcher = $session.CreateUpdateSearcher()
             $searcher.Online = $true
             $searchResult = $searcher.Search($Filter)
-            $result.SearchHResult = $searchResult.HResult
+            $result.SearchHResult = 0
             $result.SearchResultCode = $searchResult.ResultCode
+            $searchWarnings = $searchResult.Warnings
+            $result.SearchWarningCount = if ($null -eq $searchWarnings) { 0 } else { [int]$searchWarnings.Count }
             $result.Found = [int]$searchResult.Updates.Count
 
             $searchOutcome = Get-WuaOperationOutcome -HResult $result.SearchHResult -ResultCode $result.SearchResultCode -UpdateResults @()
-            if ($searchOutcome.ExitCode -ne 0) {
-                $result.Outcome = $searchOutcome.Outcome
-                $result.ExitCode = $searchOutcome.ExitCode
-                $result.Message = "Search: $($searchOutcome.Reason)"
+            $searchOutcomeName = $searchOutcome.Outcome
+            $searchExitCode = $searchOutcome.ExitCode
+            if ($searchExitCode -eq 0 -and $result.SearchWarningCount -gt 0) {
+                $searchOutcomeName = 'Unknown'
+                $searchExitCode = 3
+            }
+            if ($searchExitCode -ne 0) {
+                $result.Outcome = $searchOutcomeName
+                $result.ExitCode = $searchExitCode
+                $result.Message = "Search: $($searchOutcome.Reason); Warnings=$($result.SearchWarningCount)"
                 return $result
             }
 

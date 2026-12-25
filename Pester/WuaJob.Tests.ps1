@@ -18,9 +18,9 @@ class MockWuaResult {
 }
 
 class MockWuaSearchResult {
-    [int]$HResult
     [int]$ResultCode
     [object[]]$Updates
+    [object[]]$Warnings
 }
 
 class MockWuaOperationResult {
@@ -164,7 +164,7 @@ function New-Object {
                 [int]$SearchCode = 2,
                 [int]$DownloadOverallCode = 2,
                 [int]$InstallOverallCode = 2,
-                [int]$SearchHResult = 0,
+                [object[]]$SearchWarnings = @(),
                 [int]$DownloadOverallHResult = 0,
                 [int]$InstallOverallHResult = 0,
                 [bool]$OverallRebootRequired = $false,
@@ -199,9 +199,9 @@ function New-Object {
             }
 
             $searchResult = [MockWuaSearchResult]::new()
-            $searchResult.HResult = $SearchHResult
             $searchResult.ResultCode = $SearchCode
             $searchResult.Updates = $updates
+            $searchResult.Warnings = $SearchWarnings
 
             $downloadResult = [MockWuaOperationResult]::new()
             $downloadResult.HResult = $DownloadOverallHResult
@@ -341,9 +341,24 @@ function New-Object {
         }
     }
 
+    It 'stops after search warnings in install and preview modes' {
+        foreach ($scriptName in $script:JobInvokers.Keys) {
+            foreach ($previewOnly in @($false, $true)) {
+                $session = New-MockWuaSession -SearchWarnings @([pscustomobject]@{ Message = 'Mock warning' })
+                $result = & $script:JobInvokers[$scriptName] -Filter 'IsInstalled=0' -PreviewOnly $previewOnly -MockSession $session -JobScript $script:JobScripts[$scriptName]
+                $result.Outcome | Should -Be 'Unknown' -Because $scriptName
+                $result.ExitCode | Should -Be 3 -Because $scriptName
+                $result.SearchWarningCount | Should -Be 1 -Because $scriptName
+                $result.Message | Should -Match 'Warnings=1' -Because $scriptName
+                $session.Downloader.DownloadCallCount | Should -Be 0 -Because $scriptName
+                $session.Installer.InstallCallCount | Should -Be 0 -Because $scriptName
+            }
+        }
+    }
+
     It 'stops before download after a failed search' {
         foreach ($scriptName in $script:JobInvokers.Keys) {
-            $session = New-MockWuaSession -SearchCode 4 -SearchHResult -1
+            $session = New-MockWuaSession -SearchCode 4
             $result = & $script:JobInvokers[$scriptName] -Filter 'IsInstalled=0' -PreviewOnly $false -MockSession $session -JobScript $script:JobScripts[$scriptName]
             $result.ExitCode | Should -Be 1 -Because $scriptName
             $session.Downloader.DownloadCallCount | Should -Be 0 -Because $scriptName

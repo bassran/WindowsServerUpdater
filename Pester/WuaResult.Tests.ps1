@@ -250,6 +250,7 @@ Describe 'WUA result evaluation' {
             $result.ExitCode | Should -Be 3 -Because $scriptName
             $result.Installed | Should -Be 0 -Because $scriptName
             $result.RebootRequired | Should -BeFalse -Because $scriptName
+            $result.SearchWarningCount | Should -Be 0 -Because $scriptName
             @($result.UpdateResults).Count | Should -Be 0 -Because $scriptName
         }
     }
