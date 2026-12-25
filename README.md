@@ -14,11 +14,13 @@ Dieses Repository enthält zwei unabhängige Update-Skripte und unterstützende 
 
 | Skript | Zweck |
 |--------|-------|
-| **`Update-HyperVHost.ps1`** | Aktualisiert einen **Hyper-V-Host**: Fahrt laufende VMs kontrolliert herunter, installiert freigegebene Sicherheits- und Qualitätsupdates über die WUA-COM-API, führt bei Bedarf mehrere Neustarts durch und startet die VMs anschließend wieder. Der Zustand wird über Neustarts hinweg per Zustandsdatei und Boot-Scheduled-Task persisted. |
+| **`Update-HyperVHost.ps1`** | Aktualisiert einen **Hyper-V-Host**: Fährt laufende VMs kontrolliert herunter, installiert freigegebene Sicherheits- und Qualitätsupdates über die WUA-COM-API, führt bei Bedarf mehrere Neustarts durch und startet die VMs anschließend wieder. Der Zustand wird über Neustarts hinweg per Zustandsdatei und Boot-Scheduled-Task persistiert. |
 | **`WindowsUpdateFull.ps1`** | **Allgemeines** Update für physische Maschinen und normale VMs (freigegebene Sicherheits- und Qualitätsupdates via WUA-COM-API → bedarfsabhängige Neustarts/Resume → Cleanup) mit E-Mail-Bericht. Kein externes PowerShell-Modul erforderlich. Die VM-Behandlung auf dem Hyper-V-Host bleibt dem Hyper-V-Skript vorbehalten. |
 | **`Setup-MailPassword.ps1`** | Einmalige Einrichtung: Verschlüsselt das SMTP-Passwort (AES-256) und beschränkt die Dateiberechtigungen auf SYSTEM/Administratoren. |
 | **`Test-MailVersand.ps1`** | SMTP-Diagnosewerkzeug: Testet DNS, TCP-Konnektivität und sendet eine Test-E-Mail. |
 | **`WindowsUpdateFull_Starter.cmd`** | Starter für `WindowsUpdateFull.ps1` mit automatischer UAC-Erhöhung. |
+
+> **Wichtig:** Failover-Cluster werden von beiden Skripten nicht unterstützt. Host-Neustarts und die Wiederherstellung von VMs müssen in Cluster-Umgebungen manuell geplant werden.
 
 ---
 
@@ -119,6 +121,13 @@ Zustandsbasierte Ausführung mit bedarfsabhängigen Neustarts:
 
 Es ist keine Installation von PowerShell-Modulen (z. B. PSWindowsUpdate) oder des NuGet-Paketproviders erforderlich – das Skript verwendet ausschließlich die native WUA-COM-API.
 
+### Voraussetzungen
+
+- Windows 10 Version 1809+ oder Windows Server 2019+
+- PowerShell 5.1+
+- Administratorrechte
+- Für E-Mail: `mail_aes.key` und `mail_password.enc` im Skriptverzeichnis (erstellt über `Setup-MailPassword.ps1`)
+
 ### Parameter
 
 | Parameter | Standard | Beschreibung |
@@ -156,9 +165,11 @@ Nach einem Abbruch oder `UpdateTimeout` zuerst den WUA-Zustand prüfen. Erst dan
 
 Beide Skripte verwenden dieselbe Allowlist-Logik und die native WUA-COM-API (`Microsoft.Update.Session`) – es sind keine externen PowerShell-Module erforderlich.
 
-- **Allowlist:** Freigegeben sind Sicherheits-/kritische Updates, Servicing-Stack-Updates, kumulative Qualitätsupdates und Quality Rollups sowie .NET-Updates. Previews sowie Feature-Upgrades und Feature Packs werden ausgeschlossen.
-- **Kategorisierung:** Die Sprach-unabhängige Auswahl erfolgt primär über WUA-`CategoryID`-GUIDs; englische und deutsche Kategorienamen dienen als Fallback. Die Security-/Critical-Kategorie hat Vorrang vor dem Wort `Driver` im Titel, die echte `Drivers`-Kategorie bleibt dagegen immer ausgeschlossen. Bei `Updates` und `Update Rollups` muss zusätzlich der Titel zur Quality-Allowlist passen.
+- **Allowlist:** Freigegeben sind Sicherheits-/kritische Updates, Servicing-Stack-Updates, kumulative Qualitätsupdates und Quality Rollups sowie .NET-Updates. Treiber, Previews sowie Feature-Upgrades und Feature Packs werden ausgeschlossen.
+- **Kategorisierung:** Die sprachunabhängige Auswahl erfolgt primär über WUA-`CategoryID`-GUIDs; englische und deutsche Kategorienamen dienen als Fallback. Die Security-/Critical-Kategorie hat Vorrang vor dem Wort `Driver` im Titel, die echte `Drivers`-Kategorie bleibt dagegen immer ausgeschlossen. Bei `Updates` und `Update Rollups` muss zusätzlich der Titel zur Quality-Allowlist passen. Updates ohne erkennbare freigegebene Kategorie werden mit Begründung im Log übersprungen.
 - **Skript- und State-Sicherheit:** Skript-, Log-, Mailschlüssel- und State-Pfade werden auf FullControl ausschließlich für SYSTEM und Administratoren beschränkt. Vor dem Lesen wird der State-Besitzer geprüft; ein nicht vertrauenswürdiger Besitzer führt zum Abbruch. Unsichere Pfade werden im normalen Lauf repariert, unter `-WhatIf` jedoch nicht verändert und stattdessen abgelehnt. Ein dedizierter Skriptordner wird empfohlen.
+- **Update-Quelle und WSUS:** Beide Skripte setzen `IUpdateSearcher.Online = $true` und konfigurieren keinen WSUS-Server. Prüfe in WSUS-Umgebungen vor dem produktiven Einsatz mit `-PreviewOnly`, welche Updates die konfigurierte WUA-Quelle liefert.
+- **Nicht enthalten:** Definition Updates wie Defender-Signaturen sowie das Malicious Software Removal Tool (MSRT) sind nicht ausdrücklich freigegeben und werden von der aktuellen Allowlist nicht installiert.
 - **`-PreviewOnly`:** Suche und Protokollierung der `ALLOW`-/`SKIP`-Entscheidungen ohne Installation, Neustart, VM-, Task-, State-, Cleanup-, Adapter- oder E-Mail-Aktionen.
 - **Suchfilter:** Über `-UpdateFilterString` kann der WUA-Suchfilter angepasst werden (Standard: `IsInstalled=0 and IsHidden=0`).
 - **Timeout:** Die Update-Suche und -Installation läuft als Hintergrund-Job mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s), damit ein hängender WUA-Dienst das Skript nicht blockieren kann.
@@ -251,6 +262,8 @@ This repository contains two independent update scripts and supporting tools:
 | **`Setup-MailPassword.ps1`** | One-time setup: encrypts the SMTP password (AES-256) and restricts file permissions to SYSTEM/Administrators. |
 | **`Test-MailVersand.ps1`** | SMTP diagnostic tool: tests DNS, TCP connectivity, and sends a test email. |
 | **`WindowsUpdateFull_Starter.cmd`** | Launcher for `WindowsUpdateFull.ps1` with automatic UAC elevation. |
+
+> **Important:** Failover clusters are not supported by either script. Host reboots and VM recovery must be planned manually in cluster environments.
 
 ---
 
@@ -351,6 +364,13 @@ State-based execution with needs-based reboots:
 
 No installation of PowerShell modules (e.g., PSWindowsUpdate) or the NuGet package provider is required – the script uses only the native WUA COM API.
 
+### Requirements
+
+- Windows 10 version 1809+ or Windows Server 2019+
+- PowerShell 5.1+
+- Administrator rights
+- For email: `mail_aes.key` and `mail_password.enc` in the script directory (created via `Setup-MailPassword.ps1`)
+
 ### Parameters
 
 | Parameter | Default | Description |
@@ -388,9 +408,11 @@ After an abort or `UpdateTimeout`, verify the WUA state first. Only then continu
 
 Both scripts use the same allowlist logic and the native WUA COM API (`Microsoft.Update.Session`) – no external PowerShell modules are required.
 
-- **Allowlist:** Security/critical updates, servicing-stack updates, cumulative quality updates and quality rollups, and .NET updates are allowed. Previews, feature upgrades, and feature packs are excluded.
-- **Categorization:** Selection primarily uses language-independent WUA `CategoryID` GUIDs; English and German category names are fallbacks. Security/Critical classification takes precedence over the word `Driver` in the title, while the actual `Drivers` classification remains excluded. `Updates` and `Update Rollups` additionally require an allowlisted quality title.
+- **Allowlist:** Security/critical updates, servicing-stack updates, cumulative quality updates and quality rollups, and .NET updates are allowed. Drivers, previews, feature upgrades, and feature packs are excluded.
+- **Categorization:** Selection primarily uses language-independent WUA `CategoryID` GUIDs; English and German category names are fallbacks. Security/Critical classification takes precedence over the word `Driver` in the title, while the actual `Drivers` classification remains excluded. `Updates` and `Update Rollups` additionally require an allowlisted quality title. Updates without a recognized allowlisted category are skipped with a logged reason.
 - **Script and state security:** Script, log, mail-key, and state paths are restricted to FullControl for SYSTEM and Administrators only. The state owner is verified before reading; an untrusted owner aborts the run. Insecure paths are repaired during normal runs but are rejected rather than changed under `-WhatIf`. A dedicated script folder is recommended.
+- **Update source and WSUS:** Both scripts set `IUpdateSearcher.Online = $true` and do not configure a WSUS server. In WSUS environments, use `-PreviewOnly` before production to verify which updates the configured WUA source returns.
+- **Not included:** Definition Updates such as Defender signatures and the Malicious Software Removal Tool (MSRT) are not explicitly allowlisted and are not installed by the current policy.
 - **`-PreviewOnly`:** Searches and logs `ALLOW`/`SKIP` decisions without installation, reboot, VM, task, state, cleanup, adapter, or email actions.
 - **Search filter:** The WUA search filter can be customized via `-UpdateFilterString` (default: `IsInstalled=0 and IsHidden=0`).
 - **Timeout:** Update search and installation run as a background job with a configurable timeout (`-UpdateTimeoutSeconds`, default 7200s) so that a hanging WUA service cannot block the script.
