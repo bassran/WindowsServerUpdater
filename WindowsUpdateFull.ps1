@@ -1143,7 +1143,8 @@ function Invoke-WuaUpdateJob {
         [int]$TimeoutSeconds,
         [switch]$PreviewOnly,
         [switch]$DownloadOnly,
-        [string[]]$RequiredUpdateIds = @()
+        [string[]]$RequiredUpdateIds = @(),
+        [switch]$SkipDownload
     )
 
     $mode = if ($PreviewOnly) { 'Preview' } elseif ($DownloadOnly) { 'Download' } else { 'Install' }
@@ -1165,10 +1166,10 @@ function Invoke-WuaUpdateJob {
         ${function:New-WuaUpdateResult}.ToString()
         '}'
     ) -join [Environment]::NewLine)
-    $jobArguments = @($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, ($RequiredUpdateIds -join ','))
+    $jobArguments = @($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, ($RequiredUpdateIds -join ','), [bool]$SkipDownload)
 
     $job = Start-Job -Name 'WindowsUpdateFull_WUA' -InitializationScript $policyInitialization -ScriptBlock {
-        param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, [string]$RequiredUpdateIdsText)
+        param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, [string]$RequiredUpdateIdsText, [bool]$SkipDownload)
         $requiredUpdateIds = @($RequiredUpdateIdsText -split ',' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         $ErrorActionPreference = 'Stop'
         $progressPreference = 'SilentlyContinue'
@@ -1246,11 +1247,17 @@ function Invoke-WuaUpdateJob {
                 }
             }
 
-            $downloader = $session.CreateUpdateDownloader()
-            $downloader.Updates = $selectedUpdates
-            $downloadResult = $downloader.Download()
-            $result.DownloadHResult = $downloadResult.HResult
-            $result.DownloadResultCode = $downloadResult.ResultCode
+            if (-not $SkipDownload) {
+                $downloader = $session.CreateUpdateDownloader()
+                $downloader.Updates = $selectedUpdates
+                $downloadResult = $downloader.Download()
+                $result.DownloadHResult = $downloadResult.HResult
+                $result.DownloadResultCode = $downloadResult.ResultCode
+            }
+            else {
+                $result.DownloadHResult = 0
+                $result.DownloadResultCode = 2
+            }
 
             for ($i = 0; $i -lt $result.Selected; $i++) {
                 $metadata = $selectedMetadata[$i]
@@ -1266,11 +1273,17 @@ function Invoke-WuaUpdateJob {
                     RebootRequired = $false
                     Error = ''
                 }
+                if ($SkipDownload) {
+                    $entry.DownloadHResult = 0
+                    $entry.DownloadResultCode = 2
+                }
                 $updateDownloadResult = $null
                 try {
-                    $updateDownloadResult = $downloadResult.GetUpdateResult($i)
-                    $entry.DownloadHResult = $updateDownloadResult.HResult
-                    $entry.DownloadResultCode = $updateDownloadResult.ResultCode
+                    if (-not $SkipDownload) {
+                        $updateDownloadResult = $downloadResult.GetUpdateResult($i)
+                        $entry.DownloadHResult = $updateDownloadResult.HResult
+                        $entry.DownloadResultCode = $updateDownloadResult.ResultCode
+                    }
                 }
                 catch {
                     $entry.Error = [string]$_
@@ -1391,10 +1404,14 @@ function Invoke-WindowsUpdate {
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [string]$Filter,
-        [int]$TimeoutSeconds
+        [int]$TimeoutSeconds,
+        [switch]$DownloadOnly,
+        [string[]]$RequiredUpdateIds = @(),
+        [switch]$SkipDownload
     )
 
-    if (-not $PSCmdlet.ShouldProcess('Windows Update', "Allowlisted Updates suchen und installieren (Filter: $Filter)")) {
+    $operation = if ($DownloadOnly) { 'Allowlisted Updates suchen und herunterladen' } else { 'Heruntergeladene Updates suchen und installieren' }
+    if (-not $PSCmdlet.ShouldProcess('Windows Update', "$operation (Filter: $Filter)")) {
         Write-Log -Level Info -Message 'WhatIf: Windows Update NICHT ausgefuehrt.'
         $whatIfResult = New-WuaUpdateResult
         $whatIfResult.Outcome = 'WhatIf'
@@ -1403,7 +1420,7 @@ function Invoke-WindowsUpdate {
         return $whatIfResult
     }
 
-    $updateResult = Invoke-WuaUpdateJob -Filter $Filter -TimeoutSeconds $TimeoutSeconds
+    $updateResult = Invoke-WuaUpdateJob -Filter $Filter -TimeoutSeconds $TimeoutSeconds -DownloadOnly:$DownloadOnly -RequiredUpdateIds $RequiredUpdateIds -SkipDownload:$SkipDownload
     foreach ($decision in @($updateResult.Decisions)) {
         Write-UpdatePolicyDecision -Decision $decision
     }
@@ -1415,7 +1432,10 @@ function Invoke-WindowsUpdate {
     }
 
     if ($updateResult.ExitCode -eq 0) {
-        if ([int]$updateResult.Found -eq 0) {
+        if ($DownloadOnly -and [int]$updateResult.Selected -gt 0) {
+            Write-Log -Level Info -Message "Windows Update: $($updateResult.Downloaded) von $($updateResult.Selected) allowlisted Updates heruntergeladen."
+        }
+        elseif ([int]$updateResult.Found -eq 0) {
             Write-Log -Level Info -Message 'Windows Update: 0 Updates gefunden.'
         }
         elseif ([int]$updateResult.Selected -eq 0) {
@@ -1478,7 +1498,7 @@ function Invoke-Updates {
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
-    if (-not $PSCmdlet.ShouldProcess('Windows Update', 'Updates suchen und installieren')) {
+    if (-not $PSCmdlet.ShouldProcess('Windows Update', 'Updates suchen, herunterladen und installieren')) {
         Write-Log 'WhatIf: Windows Update NICHT ausgefuehrt.'
         return 0
     }
@@ -1487,7 +1507,26 @@ function Invoke-Updates {
     }
 
     try {
-        $updateResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds
+        $deadline = (Get-Date).AddSeconds($UpdateTimeoutSeconds)
+        $downloadResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds -DownloadOnly
+        if ($downloadResult.ExitCode -ne 0) {
+            if ([bool]$downloadResult.RebootRequired) {
+                Write-Log 'Neustart erforderlich; wegen des Download-Fehlers erfolgt kein automatischer Neustart.' 'WARN'
+            }
+            $failureMessage = "Windows Update download ended with outcome '$($downloadResult.Outcome)' (ExitCode=$($downloadResult.ExitCode)). $($downloadResult.Message)"
+            return Invoke-Failure -Message $failureMessage -ExitCode ([int]$downloadResult.ExitCode)
+        }
+
+        $updateResult = $downloadResult
+        $requiredUpdateIds = @($downloadResult.SelectedUpdateIds | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        if ($requiredUpdateIds.Count -gt 0) {
+            $remainingSeconds = [int][Math]::Ceiling(($deadline - (Get-Date)).TotalSeconds)
+            if ($remainingSeconds -le 0) {
+                return Invoke-Failure -Message 'Windows Update time budget expired before installation. Task and state were reset for the next unattended run.' -ExitCode 4
+            }
+            $updateResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $remainingSeconds -RequiredUpdateIds $requiredUpdateIds -SkipDownload
+        }
+
         if ($updateResult.ExitCode -ne 0) {
             if ([int]$updateResult.ExitCode -eq 4) {
                 return Invoke-UpdateTimeout -UpdateResult $updateResult
@@ -1517,7 +1556,7 @@ function Invoke-Updates {
         return Invoke-Cleanup
     }
     catch {
-        return Invoke-Failure -Message ("Error during update installation: $_")
+        return Invoke-Failure -Message ("Error during update processing: $_")
     }
 }
 

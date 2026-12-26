@@ -129,7 +129,7 @@ Describe 'WUA job orchestration' {
             $script:JobScripts[$scriptName] = [scriptblock]::Create($jobScriptText)
 
             $prefix = @'
-param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly = $false, [string[]]$RequiredUpdateIds = @(), $MockSession, [scriptblock]$JobScript)
+param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly = $false, [string[]]$RequiredUpdateIds = @(), [bool]$SkipDownload = $false, $MockSession, [scriptblock]$JobScript)
 function New-Object {
     param([string]$ComObject)
     if ($ComObject -eq 'Microsoft.Update.Session') {
@@ -150,7 +150,7 @@ function New-Object {
                 $definitions['New-WuaUpdateResult'].Extent.Text
             ) -join [Environment]::NewLine
             $suffix = @'
-& $JobScript $Filter $PreviewOnly $DownloadOnly ($RequiredUpdateIds -join ',')
+& $JobScript $Filter $PreviewOnly $DownloadOnly ($RequiredUpdateIds -join ',') $SkipDownload
 '@
             $script:JobInvokers[$scriptName] = [scriptblock]::Create(
                 $prefix + [Environment]::NewLine + $functionText + [Environment]::NewLine + $suffix
@@ -365,6 +365,19 @@ function New-Object {
             $result.Downloaded | Should -Be 1 -Because $scriptName
             $result.Installed | Should -Be 1 -Because $scriptName
             $result.SelectedUpdateIds | Should -Contain $requiredId -Because $scriptName
+        }
+    }
+
+    It 'skips download when installing already downloaded updates' {
+        foreach ($scriptName in $script:JobInvokers.Keys) {
+            $session = New-MockWuaSession
+            $requiredId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
+            $result = & $script:JobInvokers[$scriptName] -Filter 'IsInstalled=0' -PreviewOnly $false -RequiredUpdateIds @($requiredId) -SkipDownload $true -MockSession $session -JobScript $script:JobScripts[$scriptName]
+            $result.Outcome | Should -Be 'Succeeded' -Because $scriptName
+            $result.Downloaded | Should -Be 1 -Because $scriptName
+            $result.Installed | Should -Be 1 -Because $scriptName
+            $session.Downloader.DownloadCallCount | Should -Be 0 -Because $scriptName
+            $session.Installer.InstallCallCount | Should -Be 1 -Because $scriptName
         }
     }
 

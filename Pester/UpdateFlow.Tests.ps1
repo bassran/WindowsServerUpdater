@@ -21,15 +21,23 @@ Describe 'Update flow safety' {
         }
 
         $fullPrefix = @'
-param($UpdateResult)
-$mockResult = $UpdateResult
+param([object[]]$UpdateResults, [int]$ElapsedSeconds = 0)
 $UpdateFilterString = 'IsInstalled=0 and IsHidden=0'
 $UpdateTimeoutSeconds = 7200
 $script:State = [pscustomobject]@{ Phase = 'Updates'; LastNote = '' }
 $script:CallLog = [System.Collections.Generic.List[string]]::new()
+$script:ResultIndex = 0
+$script:Now = [datetime]'2026-01-01'
+function Get-Date {
+    return $script:Now
+}
 function Invoke-WindowsUpdate {
-    param($Filter, $TimeoutSeconds)
-    return $mockResult
+    param($Filter, $TimeoutSeconds, [switch]$DownloadOnly, [string[]]$RequiredUpdateIds = @(), [switch]$SkipDownload)
+    $script:CallLog.Add("WUA=Download:$DownloadOnly;Skip:$SkipDownload;Timeout:$TimeoutSeconds;Ids:$($RequiredUpdateIds -join ';')")
+    $result = $UpdateResults[$script:ResultIndex]
+    $script:ResultIndex++
+    $script:Now = $script:Now.AddSeconds($ElapsedSeconds)
+    return $result
 }
 function Invoke-Failure {
     param([string]$Message, [int]$ExitCode = 1)
@@ -64,12 +72,54 @@ $exitCode = Invoke-Updates
 return [pscustomobject]@{
     ExitCode = $exitCode
     Calls = @($script:CallLog)
+    WuaCalls = @($script:CallLog | Where-Object { $_ -like 'WUA=*' })
 }
 '@
         $script:FullUpdatesInvoker = [scriptblock]::Create(
             $fullPrefix + [Environment]::NewLine +
             $script:Definitions['WindowsUpdateFull.ps1']['Invoke-Updates'].Extent.Text +
             [Environment]::NewLine + $fullSuffix
+        )
+
+        $failurePrefix = @'
+param([int]$ExitCode)
+$ResumeTaskName = 'Task'
+$legacyStepFile = 'C:\legacy.step'
+$logFile = 'C:\log.txt'
+$script:CallLog = [System.Collections.Generic.List[string]]::new()
+function Write-Log {
+    param([string]$Message, [string]$Level = 'INFO')
+}
+function Remove-ResumeTask {
+    param([string]$TaskName)
+    $script:CallLog.Add('RemoveTask')
+}
+function Remove-UpdateState {
+    $script:CallLog.Add('RemoveState')
+}
+function Test-Path {
+    param([string]$LiteralPath)
+    return $false
+}
+function Send-LogByMail {
+    param($LogFilePath, $Subject)
+    $script:CallLog.Add('Email')
+}
+function Get-ErrorSubject {
+    return 'Error'
+}
+'@
+        $failureSuffix = @'
+$code = Invoke-Failure -Message 'download timeout' -ExitCode $ExitCode
+return [pscustomobject]@{
+    ExitCode = $code
+    Calls = @($script:CallLog)
+}
+'@
+        $script:FullFailureInvoker = [scriptblock]::Create(
+            $failurePrefix + [Environment]::NewLine +
+            $script:Definitions['WindowsUpdateFull.ps1']['Invoke-Failure'].Extent.Text +
+            [Environment]::NewLine + $failureSuffix
         )
 
         $hypervPrefix = @'
@@ -126,18 +176,88 @@ return [pscustomobject]@{
         }
     }
 
-    It 'uses the timeout path without reboot or cleanup' {
+    It 'resets after a download timeout without reboot or installation' {
         $updateResult = [pscustomobject]@{
             ExitCode = 4
             RebootRequired = $true
             Outcome = 'InProgress'
-            Message = 'Mock timeout'
+            Message = 'Mock download timeout'
         }
         $result = & $script:FullUpdatesInvoker $updateResult
         $result.ExitCode | Should -Be 4
-        $result.Calls | Should -Contain 'Timeout'
+        $result.Calls | Should -Contain 'Failure=4'
+        ($result.Calls -contains 'Timeout') | Should -BeFalse
         ($result.Calls -contains 'Restart') | Should -BeFalse
         ($result.Calls -contains 'Cleanup') | Should -BeFalse
+        $result.WuaCalls.Count | Should -Be 1
+    }
+
+    It 'removes task and state in the automatic download failure path' {
+        $result = & $script:FullFailureInvoker 4
+        $result.ExitCode | Should -Be 4
+        $result.Calls | Should -Contain 'RemoveTask'
+        $result.Calls | Should -Contain 'RemoveState'
+        $result.Calls | Should -Contain 'Email'
+    }
+
+    It 'uses the conservative timeout path after installation starts' {
+        $downloadResult = [pscustomobject]@{
+            ExitCode = 0
+            RebootRequired = $false
+            Outcome = 'Succeeded'
+            Message = ''
+            SelectedUpdateIds = @('update-1')
+        }
+        $installResult = [pscustomobject]@{
+            ExitCode = 4
+            RebootRequired = $true
+            Outcome = 'InProgress'
+            Message = 'Mock install timeout'
+        }
+        $result = & $script:FullUpdatesInvoker -UpdateResults @($downloadResult, $installResult)
+        $result.ExitCode | Should -Be 4
+        $result.Calls | Should -Contain 'Timeout'
+        ($result.Calls -contains 'Failure=4') | Should -BeFalse
+        ($result.Calls -contains 'Restart') | Should -BeFalse
+        $result.WuaCalls.Count | Should -Be 2
+    }
+
+    It 'downloads before installation and shares the time budget' {
+        $downloadResult = [pscustomobject]@{
+            ExitCode = 0
+            RebootRequired = $false
+            Outcome = 'Succeeded'
+            Message = ''
+            SelectedUpdateIds = @('update-1')
+        }
+        $installResult = [pscustomobject]@{
+            ExitCode = 0
+            RebootRequired = $false
+            Outcome = 'Succeeded'
+            Message = ''
+            SelectedUpdateIds = @('update-1')
+        }
+        $result = & $script:FullUpdatesInvoker -UpdateResults @($downloadResult, $installResult) -ElapsedSeconds 30
+        $result.ExitCode | Should -Be 0
+        $result.WuaCalls.Count | Should -Be 2
+        $result.WuaCalls[0] | Should -Be 'WUA=Download:True;Skip:False;Timeout:7200;Ids:'
+        $result.WuaCalls[1] | Should -Be 'WUA=Download:False;Skip:True;Timeout:7170;Ids:update-1'
+        $result.Calls | Should -Contain 'Cleanup'
+    }
+
+    It 'resets instead of starting installation after the time budget expires' {
+        $downloadResult = [pscustomobject]@{
+            ExitCode = 0
+            RebootRequired = $false
+            Outcome = 'Succeeded'
+            Message = ''
+            SelectedUpdateIds = @('update-1')
+        }
+        $result = & $script:FullUpdatesInvoker -UpdateResults @($downloadResult) -ElapsedSeconds 7200
+        $result.ExitCode | Should -Be 4
+        $result.Calls | Should -Contain 'Failure=4'
+        ($result.Calls -contains 'Timeout') | Should -BeFalse
+        $result.WuaCalls.Count | Should -Be 1
     }
 
     It 'restarts a general server after full success when reboot is required' {

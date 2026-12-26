@@ -1380,7 +1380,8 @@ function Invoke-WuaUpdateJob {
         [int]$TimeoutSeconds,
         [switch]$PreviewOnly,
         [switch]$DownloadOnly,
-        [string[]]$RequiredUpdateIds = @()
+        [string[]]$RequiredUpdateIds = @(),
+        [switch]$SkipDownload
     )
 
     $mode = if ($PreviewOnly) { 'Preview' } elseif ($DownloadOnly) { 'Download' } else { 'Install' }
@@ -1402,10 +1403,10 @@ function Invoke-WuaUpdateJob {
         ${function:New-WuaUpdateResult}.ToString()
         '}'
     ) -join [Environment]::NewLine)
-    $jobArguments = @($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, ($RequiredUpdateIds -join ','))
+    $jobArguments = @($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, ($RequiredUpdateIds -join ','), [bool]$SkipDownload)
 
     $job = Start-Job -Name 'HyperVHostUpdate_WUA' -InitializationScript $policyInitialization -ScriptBlock {
-        param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, [string]$RequiredUpdateIdsText)
+        param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, [string]$RequiredUpdateIdsText, [bool]$SkipDownload)
         $requiredUpdateIds = @($RequiredUpdateIdsText -split ',' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         $ErrorActionPreference = 'Stop'
         $progressPreference = 'SilentlyContinue'
@@ -1483,11 +1484,17 @@ function Invoke-WuaUpdateJob {
                 }
             }
 
-            $downloader = $session.CreateUpdateDownloader()
-            $downloader.Updates = $selectedUpdates
-            $downloadResult = $downloader.Download()
-            $result.DownloadHResult = $downloadResult.HResult
-            $result.DownloadResultCode = $downloadResult.ResultCode
+            if (-not $SkipDownload) {
+                $downloader = $session.CreateUpdateDownloader()
+                $downloader.Updates = $selectedUpdates
+                $downloadResult = $downloader.Download()
+                $result.DownloadHResult = $downloadResult.HResult
+                $result.DownloadResultCode = $downloadResult.ResultCode
+            }
+            else {
+                $result.DownloadHResult = 0
+                $result.DownloadResultCode = 2
+            }
 
             for ($i = 0; $i -lt $result.Selected; $i++) {
                 $metadata = $selectedMetadata[$i]
@@ -1503,11 +1510,17 @@ function Invoke-WuaUpdateJob {
                     RebootRequired = $false
                     Error = ''
                 }
+                if ($SkipDownload) {
+                    $entry.DownloadHResult = 0
+                    $entry.DownloadResultCode = 2
+                }
                 $updateDownloadResult = $null
                 try {
-                    $updateDownloadResult = $downloadResult.GetUpdateResult($i)
-                    $entry.DownloadHResult = $updateDownloadResult.HResult
-                    $entry.DownloadResultCode = $updateDownloadResult.ResultCode
+                    if (-not $SkipDownload) {
+                        $updateDownloadResult = $downloadResult.GetUpdateResult($i)
+                        $entry.DownloadHResult = $updateDownloadResult.HResult
+                        $entry.DownloadResultCode = $updateDownloadResult.ResultCode
+                    }
                 }
                 catch {
                     $entry.Error = [string]$_

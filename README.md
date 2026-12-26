@@ -106,7 +106,7 @@ Bei einem `UpdateTimeout` während der Installation ist dieser manuelle Eingriff
 
 Zustandsbasierte Ausführung mit bedarfsabhängigen Neustarts:
 
-- **Windows Update über WUA-COM-API**: Kein externes Modul erforderlich. Nur freigegebene Updates werden über die native `Microsoft.Update.Session`-COM-Schnittstelle gesucht, heruntergeladen und installiert. Läuft als Hintergrund-Job mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s).
+- **Windows Update über WUA-COM-API**: Kein externes Modul erforderlich. Nur freigegebene Updates werden über die native `Microsoft.Update.Session`-COM-Schnittstelle gesucht, heruntergeladen und installiert. Download und Installation laufen nacheinander als Hintergrund-Jobs mit gemeinsamem konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s).
 - **Initial**: Initialisiert den JSON-State; es sind keine zusätzlichen Voraussetzungen (z. B. NuGet oder PowerShell-Module) erforderlich.
 - **Updates**: Sucht und installiert ausschließlich freigegebene Updates über die WUA-COM-API. Danach wird der tatsächliche Neustartbedarf ausgewertet (WUA-Ergebnis und System-Flags).
 - **RebootPending**: Startet nur bei ausstehendem Neustart neu und setzt über einen Scheduled Task fort. Mehrere Neustart-Runden sind über `-MaxRestartRounds` begrenzbar (Standard 3).
@@ -144,7 +144,7 @@ Es ist keine Installation von PowerShell-Modulen (z. B. PSWindowsUpdate) oder de
 | `-ResumeTaskName` | `WindowsUpdate-Script` | Name des Scheduled Tasks für die Fortsetzung nach dem Start |
 | `-StartupDelaySeconds` | `60` | Wartezeit nach dem Systemstart vor dem Resume (0–600) |
 | `-UpdateFilterString` | `'IsInstalled=0 and IsHidden=0'` | WUA-Suchfilter für Updates |
-| `-UpdateTimeoutSeconds` | `7200` | Timeout für den Windows-Update-Job in Sekunden (0–43200) |
+| `-UpdateTimeoutSeconds` | `7200` | Gesamt-Timeout für Download und Installation in Sekunden (0–43200) |
 | `-PreviewOnly` | `$false` | Nur suchen und Entscheidungen protokollieren; keine Installation, Neustarts, Tasks, State-, Cleanup-, Adapter- oder E-Mail-Aktionen |
 | `-RepairPermissions` | `$false` | Einmalige Einrichtung: beschränkt den eigenen Skriptordner auf SYSTEM/Administratoren und beendet sich danach |
 | `-WhatIf` | `$false` | Probelauf ohne Installationen, Neustarts, Task- oder State-Änderungen |
@@ -179,9 +179,9 @@ Beide Skripte verwenden dieselbe Allowlist-Logik und die native WUA-COM-API (`Mi
 - **Nicht enthalten:** Definition Updates wie Defender-Signaturen sowie das Malicious Software Removal Tool (MSRT) sind nicht ausdrücklich freigegeben und werden von der aktuellen Allowlist nicht installiert.
 - **`-PreviewOnly`:** Suche und Protokollierung der `ALLOW`-/`SKIP`-Entscheidungen ohne Installation, Neustart, VM-, Task-, State-, Cleanup-, Adapter- oder E-Mail-Aktionen.
 - **Suchfilter:** Über `-UpdateFilterString` kann der WUA-Suchfilter angepasst werden (Standard: `IsInstalled=0 and IsHidden=0`).
-- **Timeout:** Die Update-Suche und -Installation läuft als Hintergrund-Job mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s), damit ein hängender WUA-Dienst das Skript nicht blockieren kann.
+- **Timeout:** Die Update-Phasen laufen als Hintergrund-Jobs mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s), damit ein hängender WUA-Dienst das Skript nicht blockieren kann. Bei `WindowsUpdateFull` teilen Download und Installation dasselbe Zeitbudget.
 - **Ergebnisbewertung:** Suche, Download und Installation werden jeweils über das Gesamtergebnis und die Einzelergebnisse aller ausgewählten Updates bewertet (`GetUpdateResult(index)`). Als installiert zählen nur Updates mit `orcSucceeded` und ohne fehlerhaften HRESULT. Positive `WU_S_*`-HRESULTs werden nicht pauschal als Fehler behandelt; Warn- und Pending-Sonderfälle wie `WU_S_UPDATE_ERROR` werden konservativ bewertet.
-- **Konservative Fehlerbehandlung:** Bei Teilerfolgen, fehlenden oder widersprüchlichen Ergebnissen gibt es keinen OK-Abschluss und keinen automatischen Neustart. Nach einem Timeout oder unklarem WUA-Status während der Installation blockiert der Zustand `UpdateTimeout` die automatische Fortsetzung; bei Hyper-V werden dann auch keine VMs automatisch gestartet. Ein Download-Timeout vor der Installation blockiert beim Hyper-V-Skript keinen erneuten Start.
+- **Konservative Fehlerbehandlung:** Bei Teilerfolgen, fehlenden oder widersprüchlichen Ergebnissen gibt es keinen OK-Abschluss und keinen automatischen Neustart. Nach einem Timeout oder unklarem WUA-Status während der Installation blockiert der Zustand `UpdateTimeout` die automatische Fortsetzung; bei Hyper-V werden dann auch keine VMs automatisch gestartet. Ein Timeout vor dem ersten erfolgreichen Download setzt Task und State automatisch zurück und blockiert keinen nächsten unbeaufsichtigten Start.
 
 ### Exitcodes
 
@@ -193,7 +193,7 @@ Beide Skripte verwenden dieselbe Allowlist-Logik und die native WUA-COM-API (`Mi
 | `3` | Teilerfolg oder unklares Ergebnis, beispielsweise `orcSucceededWithErrors` oder fehlende Einzelergebnisse |
 | `4` | Timeout oder unklarer WUA-Zustand; nach einem Installations-Timeout ist die automatische Fortsetzung blockiert |
 
-Nach einem `UpdateTimeout` während der Installation müssen WUA-Zustand und bei Hyper-V die VMs manuell geprüft werden. Vor einem neuen Lauf sind der jeweilige Resume-Task und die Zustandsdatei nach dieser Prüfung zu entfernen. Nach einem Download-Timeout vor der Installation sind beim Hyper-V-Skript keine manuellen Cleanup-Schritte nötig.
+Nach einem `UpdateTimeout` während der Installation müssen WUA-Zustand und bei Hyper-V die VMs manuell geprüft werden. Vor einem neuen Lauf sind der jeweilige Resume-Task und die Zustandsdatei nach dieser Prüfung zu entfernen. Nach einem Timeout vor dem ersten erfolgreichen Download sind bei beiden Skripten keine manuellen Cleanup-Schritte nötig.
 
 ### Pester-Tests
 
@@ -356,7 +356,7 @@ After an `UpdateTimeout` during installation, this manual intervention is requir
 
 State-based execution with needs-based reboots:
 
-- **Windows Update via WUA COM API**: No external module required. Only allowlisted updates are searched, downloaded, and installed using the native `Microsoft.Update.Session` COM interface. Runs as a background job with configurable timeout (`-UpdateTimeoutSeconds`, default 7200s).
+- **Windows Update via WUA COM API**: No external module required. Only allowlisted updates are searched, downloaded, and installed using the native `Microsoft.Update.Session` COM interface. Download and installation run sequentially as background jobs with one shared configurable timeout (`-UpdateTimeoutSeconds`, default 7200s).
 - **Initial**: Initializes the JSON state; no additional prerequisites (e.g., NuGet or PowerShell modules) are required.
 - **Updates**: Searches for and installs only allowlisted updates via the WUA COM API. It then evaluates the actual reboot requirement (WUA result and system flags).
 - **RebootPending**: Reboots only when a reboot is pending and continues via a scheduled task. Multiple reboot rounds can be limited with `-MaxRestartRounds` (default 3).
@@ -394,7 +394,7 @@ No installation of PowerShell modules (e.g., PSWindowsUpdate) or the NuGet packa
 | `-ResumeTaskName` | `WindowsUpdate-Script` | Name of the scheduled task used to continue after startup |
 | `-StartupDelaySeconds` | `60` | Wait time after startup before resuming (0–600) |
 | `-UpdateFilterString` | `'IsInstalled=0 and IsHidden=0'` | WUA search filter for updates |
-| `-UpdateTimeoutSeconds` | `7200` | Timeout for the Windows Update job in seconds (0–43200) |
+| `-UpdateTimeoutSeconds` | `7200` | Shared timeout for download and installation in seconds (0–43200) |
 | `-PreviewOnly` | `$false` | Search and log decisions only; no installation, reboot, task, state, cleanup, adapter, or email actions |
 | `-RepairPermissions` | `$false` | One-time setup: restricts the dedicated script folder to SYSTEM/Administrators, then exits |
 | `-WhatIf` | `$false` | Dry run without installations, reboots, task changes, or state changes |
@@ -429,9 +429,9 @@ Both scripts use the same allowlist logic and the native WUA COM API (`Microsoft
 - **Not included:** Definition Updates such as Defender signatures and the Malicious Software Removal Tool (MSRT) are not explicitly allowlisted and are not installed by the current policy.
 - **`-PreviewOnly`:** Searches and logs `ALLOW`/`SKIP` decisions without installation, reboot, VM, task, state, cleanup, adapter, or email actions.
 - **Search filter:** The WUA search filter can be customized via `-UpdateFilterString` (default: `IsInstalled=0 and IsHidden=0`).
-- **Timeout:** Update search and installation run as a background job with a configurable timeout (`-UpdateTimeoutSeconds`, default 7200s) so that a hanging WUA service cannot block the script.
+- **Timeout:** Update phases run as background jobs with a configurable timeout (`-UpdateTimeoutSeconds`, default 7200s) so that a hanging WUA service cannot block the script. In `WindowsUpdateFull`, download and installation share the same time budget.
 - **Result evaluation:** Search, download, and installation are evaluated using both the overall result and the individual result of every selected update (`GetUpdateResult(index)`). Only updates with `orcSucceeded` and no failing HRESULT count as installed. Positive `WU_S_*` HRESULTs are not blanket-treated as errors; warning and pending special cases such as `WU_S_UPDATE_ERROR` are evaluated conservatively.
-- **Conservative failure handling:** Partial success, missing results, or contradictory results never produce an OK completion or an automatic reboot. After a timeout or unclear WUA state during installation, the `UpdateTimeout` state blocks automatic continuation; on Hyper-V, VMs are not started automatically either. A download timeout before installation does not block a new Hyper-V script start.
+- **Conservative failure handling:** Partial success, missing results, or contradictory results never produce an OK completion or an automatic reboot. After a timeout or unclear WUA state during installation, the `UpdateTimeout` state blocks automatic continuation; on Hyper-V, VMs are not started automatically either. A timeout before the first successful download automatically resets the task and state and does not block the next unattended start.
 
 ### Exit codes
 
@@ -443,7 +443,7 @@ Both scripts use the same allowlist logic and the native WUA COM API (`Microsoft
 | `3` | Partial success or unclear result, such as `orcSucceededWithErrors` or missing individual results |
 | `4` | Timeout or unclear WUA state; automatic continuation is blocked after an installation timeout |
 
-After an `UpdateTimeout` during installation, manually verify the WUA state and, on Hyper-V, the VMs. Before a new run, remove the respective resume task and state file after this verification. After a download timeout before installation, no manual Hyper-V cleanup is required.
+After an `UpdateTimeout` during installation, manually verify the WUA state and, on Hyper-V, the VMs. Before a new run, remove the respective resume task and state file after this verification. After a timeout before the first successful download, no manual cleanup is required in either script.
 
 ### Pester tests
 
