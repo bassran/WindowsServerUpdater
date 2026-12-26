@@ -88,6 +88,8 @@ Describe 'WUA job orchestration' {
         $script:Root = Join-Path $PSScriptRoot '..'
         $script:JobInvokers = @{}
         $script:JobScripts = @{}
+        $script:JobFunctionTexts = @{}
+        $script:PolicyInitializationTexts = @{}
 
         foreach ($scriptName in @('WindowsUpdateFull.ps1', 'Update-HyperVHost.ps1')) {
             $path = Join-Path $script:Root $scriptName
@@ -106,6 +108,7 @@ Describe 'WUA job orchestration' {
                 $definitions[$functionAst.Name] = $functionAst
             }
 
+            $script:JobFunctionTexts[$scriptName] = $definitions['Invoke-WuaUpdateJob'].Extent.Text
             $startJob = $definitions['Invoke-WuaUpdateJob'].FindAll({
                 param($node)
                 $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Start-Job'
@@ -129,7 +132,7 @@ Describe 'WUA job orchestration' {
             $script:JobScripts[$scriptName] = [scriptblock]::Create($jobScriptText)
 
             $prefix = @'
-param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly = $false, [string[]]$RequiredUpdateIds = @(), [bool]$SkipDownload = $false, $MockSession, [scriptblock]$JobScript)
+param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly = $false, [string[]]$RequiredUpdateIds = @(), [bool]$SkipDownload = $false, [string]$PolicyInitializationText = '', $MockSession, [scriptblock]$JobScript)
 function New-Object {
     param([string]$ComObject)
     if ($ComObject -eq 'Microsoft.Update.Session') {
@@ -149,8 +152,9 @@ function New-Object {
                 $definitions['Get-WuaOperationOutcome'].Extent.Text
                 $definitions['New-WuaUpdateResult'].Extent.Text
             ) -join [Environment]::NewLine
+            $script:PolicyInitializationTexts[$scriptName] = $functionText
             $suffix = @'
-& $JobScript $Filter $PreviewOnly $DownloadOnly ($RequiredUpdateIds -join ',') $SkipDownload
+& $JobScript $Filter $PreviewOnly $DownloadOnly ($RequiredUpdateIds -join ',') $SkipDownload $PolicyInitializationText
 '@
             $script:JobInvokers[$scriptName] = [scriptblock]::Create(
                 $prefix + [Environment]::NewLine + $functionText + [Environment]::NewLine + $suffix
@@ -226,6 +230,45 @@ function New-Object {
             $session.Downloader = $downloader
             $session.Installer = $installer
             return $session
+        }
+    }
+
+    It 'passes policy initialization as job input instead of an encoded initialization command' {
+        foreach ($scriptName in $script:JobInvokers.Keys) {
+            $functionText = $script:JobFunctionTexts[$scriptName]
+            $functionText | Should -Not -Match '-InitializationScript' -Because $scriptName
+            $functionText | Should -Match ([regex]::Escape('$policyInitialization.ToString()')) -Because $scriptName
+            $jobText = $script:JobScripts[$scriptName].ToString()
+            $jobText | Should -Match '\[string\]\$PolicyInitializationText' -Because $scriptName
+            $jobText | Should -Match ([regex]::Escape('. ([scriptblock]::Create($PolicyInitializationText))')) -Because $scriptName
+        }
+    }
+
+    It 'loads the full policy initialization through job arguments' {
+        foreach ($scriptName in $script:PolicyInitializationTexts.Keys) {
+            $initializationText = $script:PolicyInitializationTexts[$scriptName]
+            $jobArguments = @('IsInstalled=0', $false, $false, '', $false, $initializationText)
+            $job = $null
+            try {
+                $job = Start-Job -ScriptBlock {
+                    param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, [string]$RequiredUpdateIdsText, [bool]$SkipDownload, [string]$PolicyInitializationText)
+                    if ($Filter -ne 'IsInstalled=0' -or $PreviewOnly -or $DownloadOnly -or $RequiredUpdateIdsText -ne '' -or $SkipDownload) {
+                        throw 'Job arguments were not bound correctly.'
+                    }
+                    . ([scriptblock]::Create($PolicyInitializationText))
+                    if ($null -eq (Get-Command 'Get-UpdatePolicyDecision' -ErrorAction SilentlyContinue)) {
+                        throw 'Policy initialization was not loaded.'
+                    }
+                    'OK'
+                } -ArgumentList $jobArguments
+                $result = Receive-Job -Job $job -Wait -ErrorAction Stop | Select-Object -Last 1
+                $result | Should -Be 'OK' -Because $scriptName
+            }
+            finally {
+                if ($null -ne $job) {
+                    Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
     }
 

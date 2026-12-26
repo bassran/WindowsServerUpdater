@@ -1412,10 +1412,11 @@ function Invoke-WuaUpdateJob {
         ${function:New-WuaUpdateResult}.ToString()
         '}'
     ) -join [Environment]::NewLine)
-    $jobArguments = @($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, ($RequiredUpdateIds -join ','), [bool]$SkipDownload)
+    $jobArguments = @($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, ($RequiredUpdateIds -join ','), [bool]$SkipDownload, $policyInitialization.ToString())
 
-    $job = Start-Job -Name 'HyperVHostUpdate_WUA' -InitializationScript $policyInitialization -ScriptBlock {
-        param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, [string]$RequiredUpdateIdsText, [bool]$SkipDownload)
+    $job = Start-Job -Name 'HyperVHostUpdate_WUA' -ScriptBlock {
+        param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, [string]$RequiredUpdateIdsText, [bool]$SkipDownload, [string]$PolicyInitializationText)
+        . ([scriptblock]::Create($PolicyInitializationText))
         $requiredUpdateIds = @($RequiredUpdateIdsText -split ',' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         $ErrorActionPreference = 'Stop'
         $progressPreference = 'SilentlyContinue'
