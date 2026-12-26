@@ -107,6 +107,40 @@
         }
     }
 
+    It 'allows Microsoft Defender Antivirus definition updates' {
+        $cases = @(
+            @{ Title = 'Security Intelligence-Update für Microsoft Defender Antivirus – KB2267602'; Product = 'Microsoft Defender Antivirus' },
+            @{ Title = 'Security Intelligence Update for Microsoft Defender Antivirus'; Product = 'Microsoft Defender Antivirus' },
+            @{ Title = 'Definition Update for Windows Defender Antivirus'; Product = 'Windows Defender Antivirus' },
+            @{ Title = 'Definitionsupdate für Microsoft Defender Antivirus'; Product = 'Microsoft Defender Antivirus' }
+        )
+        foreach ($scriptName in $script:PolicyInvokers.Keys) {
+            foreach ($case in $cases) {
+                $update = New-PolicyUpdate -Title $case.Title -Categories @(
+                    (New-Category -Name 'Definition Updates'),
+                    (New-Category -Name $case.Product)
+                )
+                $decision = & $script:PolicyInvokers[$scriptName] -Update $update
+                $decision.IsAllowed | Should -BeTrue -Because "$scriptName $($case.Title)"
+            }
+        }
+    }
+
+    It 'keeps unrelated definition updates and non-definition Defender updates excluded' {
+        foreach ($scriptName in $script:PolicyInvokers.Keys) {
+            $updates = @(
+                (New-PolicyUpdate -Title 'Definition Update for Contoso Product' -Categories @((New-Category -Name 'Definition Updates'))),
+                (New-PolicyUpdate -Title 'Windows Malicious Software Removal Tool x64 - KB890830' -Categories @((New-Category -Name 'Definition Updates'), (New-Category -Name 'Microsoft Windows'))),
+                (New-PolicyUpdate -Title 'Microsoft Defender Antivirus Platform Update' -Categories @((New-Category -Name 'Microsoft Defender Antivirus'))),
+                (New-PolicyUpdate -Title 'Security Intelligence Update for Microsoft Defender Antivirus' -Categories @((New-Category -Name 'Microsoft Defender Antivirus'), (New-Category -Id $script:DriversId)))
+            )
+            foreach ($update in $updates) {
+                $decision = & $script:PolicyInvokers[$scriptName] -Update $update
+                $decision.IsAllowed | Should -BeFalse -Because "$scriptName $($update.Title)"
+            }
+        }
+    }
+
     It 'requires a quality title for the general Updates classification' {
         foreach ($scriptName in $script:PolicyInvokers.Keys) {
             $update = New-PolicyUpdate -Title 'Random utility package' -Categories @((New-Category -Id $script:UpdatesId))
