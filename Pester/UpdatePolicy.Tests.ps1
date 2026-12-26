@@ -126,12 +126,23 @@
         }
     }
 
-    It 'keeps unrelated definition updates and non-definition Defender updates excluded' {
+    It 'allows Defender platform and engine updates without definition classification' {
+        foreach ($scriptName in $script:PolicyInvokers.Keys) {
+            foreach ($title in @('Microsoft Defender Antivirus Platform Update', 'Microsoft Defender Antivirus Engine Update')) {
+                $update = New-PolicyUpdate -Title $title -Categories @((New-Category -Name 'Microsoft Defender Antivirus'))
+                $decision = & $script:PolicyInvokers[$scriptName] -Update $update
+                $decision.IsAllowed | Should -BeTrue -Because "$scriptName $title"
+            }
+        }
+    }
+
+    It 'keeps unrelated updates, MSRT, and excluded classifications excluded' {
         foreach ($scriptName in $script:PolicyInvokers.Keys) {
             $updates = @(
                 (New-PolicyUpdate -Title 'Definition Update for Contoso Product' -Categories @((New-Category -Name 'Definition Updates'))),
                 (New-PolicyUpdate -Title 'Windows Malicious Software Removal Tool x64 - KB890830' -Categories @((New-Category -Name 'Definition Updates'), (New-Category -Name 'Microsoft Windows'))),
-                (New-PolicyUpdate -Title 'Microsoft Defender Antivirus Platform Update' -Categories @((New-Category -Name 'Microsoft Defender Antivirus'))),
+                (New-PolicyUpdate -Title 'Microsoft Defender Antivirus Feature Upgrade' -Categories @((New-Category -Name 'Microsoft Defender Antivirus'))),
+                (New-PolicyUpdate -Title 'Microsoft Defender Antivirus Preview Update' -Categories @((New-Category -Name 'Microsoft Defender Antivirus'))),
                 (New-PolicyUpdate -Title 'Security Intelligence Update for Microsoft Defender Antivirus' -Categories @((New-Category -Name 'Microsoft Defender Antivirus'), (New-Category -Id $script:DriversId)))
             )
             foreach ($update in $updates) {

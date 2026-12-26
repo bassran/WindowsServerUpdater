@@ -603,7 +603,7 @@ function Get-UpdatePolicyDecision {
     $defenderProduct = @($categories | Where-Object {
         @('microsoft defender antivirus', 'windows defender antivirus') -contains $_.NormalizedName
     } | Select-Object -First 1)
-    $defenderDefinition = $defenderProduct.Count -gt 0 -and $title -match '(?i)\b(?:security\s+intelligence|definitions?\s+update|definitionsupdate)\b'
+    $defenderUpdate = $defenderProduct.Count -gt 0
 
     $isAllowed = $false
     $reason = ''
@@ -623,9 +623,9 @@ function Get-UpdatePolicyDecision {
         $isAllowed = $true
         $reason = 'Allowed by security/critical classification.'
     }
-    elseif ($defenderDefinition) {
+    elseif ($defenderUpdate) {
         $isAllowed = $true
-        $reason = 'Allowed: Microsoft Defender Antivirus definition update.'
+        $reason = 'Allowed: Microsoft Defender Antivirus update.'
     }
     elseif ($title -match $driverPattern) {
         $reason = 'Denied: drivers are excluded.'
