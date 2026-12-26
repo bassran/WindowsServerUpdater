@@ -73,7 +73,7 @@ return [pscustomobject]@{
         )
 
         $hypervPrefix = @'
-param($UpdateResult, $State)
+param($UpdateResult, $State, [switch]$DownloadOnly)
 $script:CallLog = [System.Collections.Generic.List[string]]::new()
 $emailConfig = @{ SendEmail = $false }
 function Write-Log {
@@ -96,7 +96,7 @@ function Write-UpdateState {
 }
 '@
         $hypervSuffix = @'
-$exitCode = Invoke-HyperVUpdateFailure -UpdateResult $UpdateResult -VmNames @('VM1') -State $State -EmailConfig $emailConfig -TaskName 'Task'
+$exitCode = Invoke-HyperVUpdateFailure -UpdateResult $UpdateResult -VmNames @('VM1') -State $State -EmailConfig $emailConfig -TaskName 'Task' -DownloadOnly:$DownloadOnly
 return [pscustomobject]@{
     ExitCode = $exitCode
     Calls = @($script:CallLog)
@@ -179,6 +179,23 @@ return [pscustomobject]@{
         $result.Calls | Should -Contain 'RemoveTask'
         ($result.Calls -contains 'VmRestore') | Should -BeFalse
         ($result.Calls -contains 'RemoveState') | Should -BeFalse
+    }
+
+    It 'clears the initial state after a Hyper-V download timeout' {
+        $updateResult = [pscustomobject]@{
+            ExitCode = 4
+            RebootRequired = $false
+            Outcome = 'InProgress'
+            Message = 'Mock download timeout'
+        }
+        $state = [pscustomobject]@{ Phase = 'Init'; LastNote = '' }
+        $result = & $script:HyperVFailureInvoker $updateResult $state -DownloadOnly
+        $result.ExitCode | Should -Be 4
+        $result.StatePhase | Should -Be 'Init'
+        $result.Calls | Should -Contain 'RemoveTask'
+        $result.Calls | Should -Contain 'RemoveState'
+        ($result.Calls -contains 'VmRestore') | Should -BeFalse
+        ($result.Calls -contains 'WriteState') | Should -BeFalse
     }
 
     It 'restores VMs after a completed Hyper-V update failure' {

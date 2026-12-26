@@ -112,7 +112,7 @@ Test-RebootPending
         }
     }
 
-    It 'retains pending file rename detection' {
+    It 'does not reboot solely for pending file rename operations' {
         $path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
         $itemProperties = @{
             $path = [pscustomobject]@{ PendingFileRenameOperations = @('C:\Windows\pending.txt') }
@@ -120,7 +120,7 @@ Test-RebootPending
 
         foreach ($scriptName in $script:RebootInvokers.Keys) {
             $result = & $script:RebootInvokers[$scriptName] -ItemProperties $itemProperties
-            $result | Should -BeTrue -Because $scriptName
+            $result | Should -BeFalse -Because $scriptName
         }
     }
 

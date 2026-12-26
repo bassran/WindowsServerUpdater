@@ -84,6 +84,10 @@ function Invoke-VmShutdown {
     $script:CallLog.Add('VmShutdown')
     if ($FailShutdown) { throw 'Mock shutdown failure' }
 }
+function Invoke-VmShutdownFailure {
+    param([string[]]$VmNames, [string]$TaskName, [hashtable]$EmailConfig, [string]$Context = '')
+    $script:CallLog.Add("ShutdownFailure=$($VmNames -join ';')")
+}
 function Invoke-HostRestart {
     $script:CallLog.Add('Restart')
     if ($FailRestart) { throw 'Mock restart failure' }
@@ -104,8 +108,8 @@ function Invoke-HyperVCleanup {
     }
 }
 function Invoke-HyperVUpdateFailure {
-    param($UpdateResult, [string[]]$VmNames, $State, [hashtable]$EmailConfig, [string]$TaskName, [int]$Round = 0)
-    $script:CallLog.Add("Failure=$($UpdateResult.ExitCode)")
+    param($UpdateResult, [string[]]$VmNames, $State, [hashtable]$EmailConfig, [string]$TaskName, [int]$Round = 0, [switch]$DownloadOnly)
+    $script:CallLog.Add("Failure=$($UpdateResult.ExitCode);DownloadOnly=$DownloadOnly")
     return [int]$UpdateResult.ExitCode
 }
 function Send-LogByMail {
@@ -206,6 +210,13 @@ return [pscustomobject]@{
         $result.Calls | Should -Not -Contain 'Restart'
     }
 
+    It 'marks a download timeout as download-only' {
+        $result = & $script:InitialInvoker -UpdateResults @(New-InitialUpdateResult -ExitCode 4)
+        $result.ExitCode | Should -Be 4
+        $result.Calls | Should -Contain 'Failure=4;DownloadOnly=True'
+        ($result.Calls -match '^Install=').Count | Should -Be 0
+    }
+
     It 'registers recovery before shutdown and installs only downloaded IDs' {
         $updateId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
         $result = & $script:InitialInvoker -UpdateResults @(
@@ -232,14 +243,15 @@ return [pscustomobject]@{
         ($result.Calls -match '^Install=').Count | Should -Be 0
     }
 
-    It 'preserves recovery state when VM shutdown fails' {
+    It 'hands over to VM recovery when VM shutdown fails' {
         $updateId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
         $result = & $script:InitialInvoker -UpdateResults @(New-InitialUpdateResult -SelectedUpdateIds @($updateId)) -FailShutdown
         $result.ExitCode | Should -Be 1
         $result.Calls | Should -Contain 'AddTask'
         $result.Calls | Should -Contain 'VmShutdown'
-        $result.Calls | Should -Not -Contain 'Cleanup'
-        ($result.Calls -notmatch '^Cleanup').Count | Should -Be $result.Calls.Count
+        $result.Calls | Should -Contain 'State=VmShutdown'
+        $result.Calls[-1] | Should -Be 'ShutdownFailure=VM1'
+        ($result.Calls -match '^Cleanup').Count | Should -Be 0
         ($result.Calls -match '^Install=').Count | Should -Be 0
     }
 

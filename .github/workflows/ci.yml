@@ -23,29 +23,35 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+      # Do not pipe scripts into 'powershell -Command -': a trailing multi-line block
+      # is silently skipped there, so failed tests would not fail the job.
       - name: Install Pester
-        shell: bash
+        shell: pwsh
         run: |
-          curl -fL --retry 2 -o "$RUNNER_TEMP/Pester.5.6.1.nupkg" 'https://www.powershellgallery.com/api/v2/package/Pester/5.6.1'
-          "${{ matrix.shell }}" -NoProfile -Command - <<'POWERSHELL'
           $ErrorActionPreference = 'Stop'
-          $moduleRoot = Join-Path $env:RUNNER_TEMP 'PSModules'
-          $moduleDir = Join-Path $moduleRoot 'Pester/5.6.1'
-          $package = Join-Path $env:RUNNER_TEMP 'Pester.5.6.1.nupkg'
-          Expand-Archive -Path $package -DestinationPath $moduleDir -Force
-          Add-Content -Path $env:GITHUB_ENV -Value ("PSModulePath={0};{1}" -f $moduleRoot, $env:PSModulePath)
-          POWERSHELL
-      - name: Run Pester
-        shell: bash
+          $package = Join-Path $env:RUNNER_TEMP 'Pester.5.6.1.zip'
+          Invoke-WebRequest -Uri 'https://www.powershellgallery.com/api/v2/package/Pester/5.6.1' -OutFile $package -MaximumRetryCount 2 -RetryIntervalSec 5
+          Expand-Archive -Path $package -DestinationPath (Join-Path $env:RUNNER_TEMP 'modules/Pester/5.6.1') -Force
+      - name: Run Pester (PowerShell 7)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
         run: |
-          "${{ matrix.shell }}" -NoProfile -Command - <<'POWERSHELL'
           $ErrorActionPreference = 'Stop'
-          Import-Module Pester -RequiredVersion 5.6.1 -ErrorAction Stop
+          Import-Module (Join-Path $env:RUNNER_TEMP 'modules/Pester/5.6.1/Pester.psd1')
           $result = Invoke-Pester -Path './Pester' -Output Detailed -PassThru
-          if ($result.FailedCount -gt 0) {
+          if ($result.Result -ne 'Passed' -or $result.PassedCount -eq 0) {
               exit 1
           }
-          POWERSHELL
+      - name: Run Pester (Windows PowerShell 5.1)
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module (Join-Path $env:RUNNER_TEMP 'modules/Pester/5.6.1/Pester.psd1')
+          $result = Invoke-Pester -Path './Pester' -Output Detailed -PassThru
+          if ($result.Result -ne 'Passed' -or $result.PassedCount -eq 0) {
+              exit 1
+          }
 
   analyze:
     runs-on: windows-latest
@@ -54,22 +60,17 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
       - name: Install PSScriptAnalyzer
-        shell: bash
+        shell: pwsh
         run: |
-          curl -fL --retry 2 -o "$RUNNER_TEMP/PSScriptAnalyzer.1.22.0.nupkg" 'https://www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/1.22.0'
-          pwsh -NoProfile -Command - <<'POWERSHELL'
           $ErrorActionPreference = 'Stop'
-          $moduleRoot = Join-Path $env:RUNNER_TEMP 'PSModules'
-          $moduleDir = Join-Path $moduleRoot 'PSScriptAnalyzer/1.22.0'
-          $package = Join-Path $env:RUNNER_TEMP 'PSScriptAnalyzer.1.22.0.nupkg'
-          Expand-Archive -Path $package -DestinationPath $moduleDir -Force
-          Add-Content -Path $env:GITHUB_ENV -Value ("PSModulePath={0};{1}" -f $moduleRoot, $env:PSModulePath)
-          POWERSHELL
+          $package = Join-Path $env:RUNNER_TEMP 'PSScriptAnalyzer.1.22.0.zip'
+          Invoke-WebRequest -Uri 'https://www.powershellgallery.com/api/v2/package/PSScriptAnalyzer/1.22.0' -OutFile $package -MaximumRetryCount 2 -RetryIntervalSec 5
+          Expand-Archive -Path $package -DestinationPath (Join-Path $env:RUNNER_TEMP 'modules/PSScriptAnalyzer/1.22.0') -Force
       - name: Run PSScriptAnalyzer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Import-Module PSScriptAnalyzer -RequiredVersion 1.22.0 -ErrorAction Stop
+          Import-Module (Join-Path $env:RUNNER_TEMP 'modules/PSScriptAnalyzer/1.22.0/PSScriptAnalyzer.psd1')
           $findings = @()
           Get-ChildItem -Path . -Recurse -File -Include '*.ps1', '*.psm1' | ForEach-Object {
               $findings += @(Invoke-ScriptAnalyzer -Path $_.FullName -Severity Error -ErrorAction Stop)

@@ -87,6 +87,10 @@ function Invoke-VmShutdown {
     $script:CallLog.Add('VmShutdown')
     if ($FailShutdown) { throw 'Mock shutdown failure' }
 }
+function Invoke-VmShutdownFailure {
+    param([string[]]$VmNames, [string]$TaskName, [hashtable]$EmailConfig, [string]$Context = '', [switch]$RebootPending)
+    $script:CallLog.Add("ShutdownFailure=$($VmNames -join ';')")
+}
 function Invoke-HostRestart {
     $script:CallLog.Add('Restart')
 }
@@ -153,11 +157,12 @@ return [pscustomobject]@{
         ($result.Calls -match '^Install=').Count | Should -Be 0
     }
 
-    It 'marks shutdown uncertainty for recovery instead of cleaning up' {
+    It 'hands over to VM recovery when a later shutdown fails' {
         $result = & $script:ResumeInvoker -Phase 'RebootPending' -RebootPending $true -FailShutdown
         $result.ExitCode | Should -Be 1
         $result.StatePhase | Should -Be 'VmShutdown'
         $result.Calls | Should -Contain 'State=VmShutdown'
+        $result.Calls[-1] | Should -Be 'ShutdownFailure=VM1;VM2'
         $result.Calls | Should -Not -Contain 'Restart'
         ($result.Calls -match '^Cleanup').Count | Should -Be 0
     }

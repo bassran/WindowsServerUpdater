@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # Setup-MailPassword.ps1
 # Run once to store the SMTP password using AES encryption.
 # The generated files (mail_aes.key + mail_password.enc) must be located in

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Installs allowlisted Windows updates on a Hyper-V host and performs host reboots.
@@ -74,11 +74,18 @@ param(
     [ValidateRange(30, 1800)]
     [int]$VmShutdownTimeoutSeconds = 600,
 
+    # After a failed VM shutdown: how long to keep restarting VMs that still go off.
+    [ValidateRange(0, 1800)]
+    [int]$VmRecoveryWaitSeconds = 300,
+
     [switch]$AllowForceVmShutdown,
 
     [string]$UpdateFilterString = 'IsInstalled=0 and IsHidden=0',
 
     [switch]$PreviewOnly,
+
+    # One-time setup: restrict the dedicated script folder, then exit.
+    [switch]$RepairPermissions,
 
     [string]$StateDirectory = (Join-Path $env:ProgramData 'HyperVHostUpdate'),
 
@@ -297,6 +304,91 @@ function Test-UpdateAcl {
     return $systemFullControl -and $adminFullControl
 }
 
+function Get-UpdateNormalizedPath {
+    param([string]$Path)
+
+    $normalized = $Path.Trim().Replace('/', '\')
+    if ($normalized.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        $normalized = '\\' + $normalized.Substring(8)
+    }
+    elseif ($normalized.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
+        $normalized = $normalized.Substring(4)
+    }
+    $isAbsolute = $normalized -match '^(?:[A-Za-z]:|\\\\)' -and $normalized -notmatch '(?:^|\\)\.{1,2}(?:\\|$)'
+    if (-not $isAbsolute -and $env:OS -eq 'Windows_NT') {
+        # Resolves relative paths and '..' segments against the PowerShell location.
+        $normalized = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($normalized)
+    }
+    return $normalized.TrimEnd('\')
+}
+
+function Get-UpdateSharedLocationReason {
+    param([string]$Path)
+
+    foreach ($name in @('SystemRoot', 'ProgramFiles', 'ProgramData', 'PUBLIC')) {
+        if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+            throw "Umgebungsvariable $name fehlt; der Pfad kann nicht sicher geprueft werden."
+        }
+    }
+
+    $normalized = Get-UpdateNormalizedPath -Path $Path
+    if ($normalized -notmatch '^[A-Za-z]:\\[^\\]' -and $normalized -notmatch '^\\\\[^\\]+\\[^\\]+\\[^\\]') {
+        return 'Laufwerks- oder Freigabewurzel'
+    }
+    foreach ($exact in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432, $env:ProgramData)) {
+        if (-not [string]::IsNullOrWhiteSpace($exact) -and $normalized -eq $exact.TrimEnd('\')) {
+            return 'gemeinsam genutzter Systemordner'
+        }
+    }
+    $trees = @($env:SystemRoot)
+    $public = $env:PUBLIC.TrimEnd('\')
+    $trees += $public.Substring(0, [Math]::Max(0, $public.LastIndexOf('\')))
+    foreach ($tree in $trees) {
+        if ([string]::IsNullOrWhiteSpace($tree)) {
+            continue
+        }
+        $treeRoot = $tree.TrimEnd('\')
+        if ($normalized -eq $treeRoot -or $normalized.StartsWith($treeRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            return "Ordner unterhalb von $treeRoot"
+        }
+    }
+    return ''
+}
+
+function Get-UpdateUntrustedWriter {
+    # Lists owners and identities other than SYSTEM, Administrators and
+    # TrustedInstaller that could change the object. Read access is accepted.
+    param($Acl)
+
+    $trustedSids = @(
+        'S-1-5-18'
+        'S-1-5-32-544'
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    )
+    # WriteData, AppendData, DeleteSubdirectoriesAndFiles, Delete,
+    # ChangePermissions, TakeOwnership, GENERIC_ALL, GENERIC_WRITE
+    $writeMask = 0x500D0046
+
+    $owner = $Acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    if ($trustedSids -notcontains $owner.Value) {
+        "Besitzer $($owner.Value)"
+    }
+    foreach ($rule in @($Acl.Access)) {
+        if ([string]$rule.AccessControlType -ne 'Allow') {
+            continue
+        }
+        $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier])
+        # CREATOR OWNER (S-1-3-0) is only a template for new child objects.
+        if ($trustedSids -contains $sid.Value -or $sid.Value -eq 'S-1-3-0') {
+            continue
+        }
+        $rights = [int][System.Security.AccessControl.FileSystemRights]$rule.FileSystemRights
+        if (($rights -band $writeMask) -ne 0) {
+            "Schreibrecht $($sid.Value)"
+        }
+    }
+}
+
 function Protect-UpdatePath {
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -312,6 +404,14 @@ function Protect-UpdatePath {
     $aclTrusted = Test-UpdateAcl -Acl $acl
     if ($ownerTrusted -and $aclTrusted) {
         return $true
+    }
+    $sharedReason = Get-UpdateSharedLocationReason -Path $Path
+    if ($sharedReason -ne '') {
+        throw "Rechte von '$Path' werden nicht veraendert: $sharedReason."
+    }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Rechte von '$Path' werden nicht veraendert: Reparse Points sind nicht zulaessig."
     }
     if (-not $PSCmdlet.ShouldProcess($Path, 'Besitzer und ACL auf SYSTEM/Administratoren beschraenken')) {
         throw "Pfad '$Path' ist nicht ausreichend abgesichert; im WhatIf-Modus wird nichts geaendert."
@@ -340,22 +440,105 @@ function Protect-UpdatePath {
 }
 
 function Initialize-UpdateSecurity {
+    # Script and log folders are only checked. Permissions are replaced solely on
+    # files and folders that belong to this tool (mail credentials, state).
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [string]$ScriptPath,
         [string]$StateDirectory,
-        [string]$LogDirectory = '',
-        [string]$LogFile = ''
+        [string]$LogDirectory = ''
     )
 
     $scriptDirectory = Split-Path -Path $ScriptPath -Parent
+    foreach ($path in @($scriptDirectory, $ScriptPath)) {
+        $writers = @(Get-UpdateUntrustedWriter -Acl (Get-Acl -LiteralPath $path -ErrorAction Stop))
+        if ($writers.Count -eq 0) {
+            continue
+        }
+        $message = "'$path' ist fuer nicht vertrauenswuerdige Konten aenderbar ($($writers -join ', ')). Skript in einen eigenen Ordner legen und einmalig mit -RepairPermissions starten."
+        if (-not $WhatIfPreference) {
+            throw $message
+        }
+        Write-Log -Level Warning -Message "WhatIf: $message"
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($LogDirectory) -and $LogDirectory -ne $scriptDirectory -and (Test-Path -LiteralPath $LogDirectory)) {
+        $writers = @(Get-UpdateUntrustedWriter -Acl (Get-Acl -LiteralPath $LogDirectory -ErrorAction Stop))
+        if ($writers.Count -gt 0) {
+            Write-Log -Level Warning -Message "Log-Verzeichnis '$LogDirectory' ist fuer weitere Konten aenderbar ($($writers -join ', ')). Rechte werden nicht veraendert."
+        }
+    }
+
+    foreach ($fileName in @('mail_aes.key', 'mail_password.enc')) {
+        $path = Join-Path $scriptDirectory $fileName
+        if (-not (Test-Path -LiteralPath $path)) {
+            continue
+        }
+        if ($WhatIfPreference) {
+            if (-not (Test-UpdateAcl -Acl (Get-Acl -LiteralPath $path -ErrorAction Stop))) {
+                Write-Log -Level Warning -Message "WhatIf: Rechte von '$path' wuerden auf SYSTEM/Administratoren beschraenkt."
+            }
+            continue
+        }
+        Protect-UpdatePath -Path $path | Out-Null
+    }
+
+    $sharedReason = Get-UpdateSharedLocationReason -Path $StateDirectory
+    if ($sharedReason -ne '') {
+        throw "State-Verzeichnis '$StateDirectory' ist nicht zulaessig: $sharedReason."
+    }
+    if (-not (Test-Path -LiteralPath $StateDirectory)) {
+        if (-not $PSCmdlet.ShouldProcess($StateDirectory, 'State-Verzeichnis anlegen')) {
+            return $false
+        }
+        New-Item -ItemType Directory -Path $StateDirectory -Force -ErrorAction Stop | Out-Null
+    }
+
+    $statePaths = @($StateDirectory)
+    $stateFile = Join-Path $StateDirectory 'state.json'
+    if (Test-Path -LiteralPath $stateFile) {
+        $statePaths += $stateFile
+    }
+    foreach ($path in $statePaths) {
+        $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+        if ((Test-UpdateOwner -Acl $acl) -and (Test-UpdateAcl -Acl $acl)) {
+            continue
+        }
+        if ($WhatIfPreference) {
+            if (-not (Test-UpdateOwner -Acl $acl)) {
+                throw "Besitzer von '$path' ist nicht SYSTEM oder Administratoren. Zugriff aus Sicherheitsgruenden verweigert."
+            }
+            Write-Log -Level Warning -Message "WhatIf: Rechte von '$path' wuerden auf SYSTEM/Administratoren beschraenkt."
+            continue
+        }
+        if ($path -eq $StateDirectory) {
+            $foreignItems = @(Get-ChildItem -LiteralPath $StateDirectory -Force -ErrorAction Stop |
+                Where-Object { $_.Name -notmatch '^state(?:_[0-9a-f]{32}\.tmp|\.json)$' })
+            if ($foreignItems.Count -gt 0) {
+                throw "State-Verzeichnis '$StateDirectory' enthaelt fremde Dateien. Rechte werden nicht veraendert; bitte einen eigenen Ordner verwenden."
+            }
+        }
+        Protect-UpdatePath -Path $path -RequireTrustedOwner | Out-Null
+    }
+    return $true
+}
+
+function Repair-UpdatePermission {
+    # Explicit one-time setup (-RepairPermissions) for a dedicated script folder.
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$ScriptPath)
+
+    $scriptDirectory = Split-Path -Path $ScriptPath -Parent
+    $sharedReason = Get-UpdateSharedLocationReason -Path $scriptDirectory
+    if ($sharedReason -ne '') {
+        throw "Rechte von '$scriptDirectory' werden nicht veraendert: $sharedReason. Skript in einen eigenen Ordner verschieben, z. B. C:\Scripts."
+    }
+    if (-not $PSCmdlet.ShouldProcess($scriptDirectory, 'Zugriff auf SYSTEM/Administratoren beschraenken')) {
+        Write-Log -Message "WhatIf: Rechte von '$scriptDirectory' wurden NICHT veraendert."
+        return
+    }
+
     $paths = @($scriptDirectory, $ScriptPath)
-    if (-not [string]::IsNullOrWhiteSpace($LogDirectory) -and (Test-Path -LiteralPath $LogDirectory)) {
-        $paths += $LogDirectory
-    }
-    if (-not [string]::IsNullOrWhiteSpace($LogFile) -and (Test-Path -LiteralPath $LogFile)) {
-        $paths += $LogFile
-    }
     foreach ($fileName in @('mail_aes.key', 'mail_password.enc')) {
         $path = Join-Path $scriptDirectory $fileName
         if (Test-Path -LiteralPath $path) {
@@ -363,21 +546,9 @@ function Initialize-UpdateSecurity {
         }
     }
     foreach ($path in $paths) {
-        Protect-UpdatePath -Path $path -WhatIf:$WhatIfPreference | Out-Null
+        Protect-UpdatePath -Path $path | Out-Null
+        Write-Log -Message "Zugriff auf SYSTEM/Administratoren beschraenkt: $path"
     }
-
-    if (-not (Test-Path -LiteralPath $StateDirectory)) {
-        if (-not $PSCmdlet.ShouldProcess($StateDirectory, 'State-Verzeichnis anlegen')) {
-            return $false
-        }
-        New-Item -ItemType Directory -Path $StateDirectory -Force -ErrorAction Stop | Out-Null
-    }
-    Protect-UpdatePath -Path $StateDirectory -RequireTrustedOwner -WhatIf:$WhatIfPreference | Out-Null
-    $stateFile = Join-Path $StateDirectory 'state.json'
-    if (Test-Path -LiteralPath $stateFile) {
-        Protect-UpdatePath -Path $stateFile -RequireTrustedOwner -WhatIf:$WhatIfPreference | Out-Null
-    }
-    return $true
 }
 
 function Test-Admin {
@@ -402,12 +573,10 @@ function Test-RebootPending {
         }
     }
 
-    # 3) Pending file rename operations
     try {
         $val = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue
         if ($val -and $val.PendingFileRenameOperations) {
-            Write-Log -Level Verbose 'Reboot Pending: PendingFileRenameOperations gefunden.'
-            return $true
+            Write-Log -Level Warning 'PendingFileRenameOperations gefunden; allein wird kein automatischer Neustart ausgefuehrt.'
         }
     } catch {
         Write-Log -Level Verbose "PendingFileRename-Pruefung nicht moeglich: $_"
@@ -748,7 +917,7 @@ function Invoke-VmShutdown {
     }
 
     Write-Log -Level Error "$($failures[0].Reason) - Update-Prozess wird abgebrochen."
-    throw "$($failures[0].Reason). Erzwungenes Abschalten ist deaktiviert; Recovery-State bleibt erhalten."
+    throw "$($failures[0].Reason). Erzwungenes Abschalten ist deaktiviert; der Update-Lauf wird abgebrochen."
 }
 
 function Invoke-VmRestore {
@@ -858,6 +1027,7 @@ function Register-HyperVResumeTask {
         StateDirectory           = $StateDirectory
         MaxRestartRounds         = $MaxRestartRounds
         VmShutdownTimeoutSeconds = $VmShutdownTimeoutSeconds
+        VmRecoveryWaitSeconds    = $VmRecoveryWaitSeconds
         UpdateFilterString       = $UpdateFilterString
         ResumeTaskName           = $ResumeTaskName
         LogDirectory             = $LogDirectory
@@ -902,6 +1072,84 @@ function Invoke-HyperVCleanup {
     if ($EmailConfig.SendEmail) {
         Send-LogByMail -LogFilePath $script:LogFile `
             -Subject $Subject `
+            -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
+            -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
+    }
+}
+
+function Restore-VmsAfterShutdownFailure {
+    param(
+        [string[]]$VmNames,
+        [int]$WaitSeconds,
+        [int]$PollSeconds = 10
+    )
+
+    $names = @($VmNames | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $deadline = (Get-Date).AddSeconds($WaitSeconds)
+    Write-Log "Zuvor laufende VMs werden wiederhergestellt und $WaitSeconds Sekunden beobachtet."
+    while ($true) {
+        $offVms = @($names | Where-Object {
+            $vm = Get-VM -Name $_ -ErrorAction Stop
+            $null -ne $vm -and $vm.State -eq 'Off'
+        })
+        if ($offVms.Count -gt 0) {
+            Invoke-VmRestore -VmNames $offVms | Out-Null
+        }
+        $remaining = ($deadline - (Get-Date)).TotalSeconds
+        if ($remaining -le 0) {
+            break
+        }
+        Start-Sleep -Seconds ([int][Math]::Ceiling([Math]::Min($PollSeconds, $remaining)))
+    }
+
+    $notRunning = @($names | Where-Object {
+        $vm = Get-VM -Name $_ -ErrorAction Stop
+        $null -eq $vm -or $vm.State -ne 'Running'
+    })
+    if ($notRunning.Count -gt 0) {
+        Write-Log -Level Error ("VMs laufen nach der Wiederherstellung nicht oder ihr Status ist unbekannt: {0}" -f ($notRunning -join ', '))
+        return $false
+    }
+    Write-Log 'Alle zuvor laufenden VMs laufen wieder.'
+    return $true
+}
+
+function Invoke-VmShutdownFailure {
+    param(
+        [string[]]$VmNames,
+        [string]$TaskName,
+        [hashtable]$EmailConfig,
+        [string]$Context = '',
+        [switch]$RebootPending
+    )
+
+    $restored = $false
+    try {
+        $restored = Restore-VmsAfterShutdownFailure -VmNames $VmNames -WaitSeconds $VmRecoveryWaitSeconds
+    }
+    catch {
+        Write-Log -Level Error "VM-Wiederherstellung nicht abgeschlossen: $_"
+    }
+
+    if ($restored) {
+        if (-not $RebootPending) {
+            Invoke-HyperVCleanup -TaskName $TaskName -EmailConfig $EmailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown$Context fehlgeschlagen, VMs laufen wieder)"
+            return
+        }
+        Write-Log -Level Warning 'VMs laufen wieder. Resume-Task und Zustand bleiben wegen des ausstehenden Host-Neustarts erhalten.'
+        if ($EmailConfig.SendEmail) {
+            Send-LogByMail -LogFilePath $script:LogFile `
+                -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown$Context fehlgeschlagen, VMs laufen wieder, Host-Neustart ausstehend)" `
+                -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
+                -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
+        }
+        return
+    }
+
+    Write-Log -Level Error 'Resume-Task und Zustand bleiben erhalten. Ein erneuter Start des Skripts oder Hosts versucht die Wiederherstellung erneut.'
+    if ($EmailConfig.SendEmail) {
+        Send-LogByMail -LogFilePath $script:LogFile `
+            -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown$Context fehlgeschlagen, VMs NICHT vollstaendig gestartet)" `
             -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
             -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
     }
@@ -1456,7 +1704,8 @@ function Invoke-HyperVUpdateFailure {
         $State,
         [hashtable]$EmailConfig,
         [string]$TaskName,
-        [int]$Round = 0
+        [int]$Round = 0,
+        [switch]$DownloadOnly
     )
 
     $exitCode = [int]$UpdateResult.ExitCode
@@ -1473,7 +1722,24 @@ function Invoke-HyperVUpdateFailure {
         Write-Log -Level Warning -Message 'Neustart erforderlich; wegen des Update-Fehlers erfolgt kein automatischer Neustart.'
     }
 
-    if ($exitCode -eq 4) {
+    if ($exitCode -eq 4 -and $DownloadOnly) {
+        Write-Log -Level Error -Message 'Download-Timeout vor der Installation: Task und Zustand werden entfernt. Die VMs bleiben laufen, ein erneuter Start ist möglich.'
+        $taskRemoved = $false
+        try {
+            Remove-ResumeTask -TaskName $TaskName
+            $taskRemoved = $true
+        }
+        catch {
+            Write-Log -Level Warning -Message "Resume-Task konnte nicht entfernt werden: $_"
+        }
+        if ($taskRemoved) {
+            Remove-UpdateState
+        }
+        else {
+            Write-Log -Level Warning -Message 'Zustandsdatei bleibt erhalten, damit ein verbleibender Resume-Task nicht als Initial-Lauf startet.'
+        }
+    }
+    elseif ($exitCode -eq 4) {
         Write-Log -Level Error -Message 'WUA-Status unklar: keine automatische VM-Wiederherstellung und kein Host-Neustart. Die Zustandsdatei bleibt zur Diagnose erhalten.'
         if ($null -ne $State) {
             $State.Phase = 'UpdateTimeout'
@@ -1569,7 +1835,7 @@ function Invoke-Initial {
         return 1
     }
     if ($downloadResult.ExitCode -ne 0) {
-        $failureExitCode = Invoke-HyperVUpdateFailure -UpdateResult $downloadResult -VmNames $allVms -State $state -EmailConfig $emailConfig -TaskName $ResumeTaskName
+        $failureExitCode = Invoke-HyperVUpdateFailure -UpdateResult $downloadResult -VmNames $allVms -State $state -EmailConfig $emailConfig -TaskName $ResumeTaskName -DownloadOnly
         return $failureExitCode
     }
 
@@ -1599,13 +1865,8 @@ function Invoke-Initial {
         Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds -AllowForceVmShutdown:$AllowForceVmShutdown -EmailConfig $emailConfig
     }
     catch {
-        Write-Log -Level Error "VM-Shutdown nicht abgeschlossen: $_. Resume-Task und Zustand bleiben fuer die Wiederherstellung erhalten."
-        if ($emailConfig.SendEmail) {
-            Send-LogByMail -LogFilePath $script:LogFile `
-                -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown unsicher)" `
-                -SmtpServer $emailConfig.SmtpServer -SmtpPort $emailConfig.SmtpPort `
-                -SmtpFrom $emailConfig.SmtpFrom -SmtpTo $emailConfig.SmtpTo -SmtpUser $emailConfig.SmtpUser
-        }
+        Write-Log -Level Error "VM-Shutdown nicht abgeschlossen: $_"
+        Invoke-VmShutdownFailure -VmNames $allVms -TaskName $ResumeTaskName -EmailConfig $emailConfig
         return 1
     }
 
@@ -1793,13 +2054,9 @@ function Invoke-Resume {
             catch {
                 Write-Log -Level Warning "Recovery-Zustand konnte nicht geschrieben werden: $_"
             }
-            Write-Log -Level Error "VM-Shutdown in Runde $round nicht abgeschlossen: $_. Resume-Task und Zustand bleiben fuer die Wiederherstellung erhalten."
-            if ($emailCfg.SendEmail) {
-                Send-LogByMail -LogFilePath $script:LogFile `
-                    -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown in Runde $round unsicher)" `
-                    -SmtpServer $emailCfg.SmtpServer -SmtpPort $emailCfg.SmtpPort `
-                    -SmtpFrom $emailCfg.SmtpFrom -SmtpTo $emailCfg.SmtpTo -SmtpUser $emailCfg.SmtpUser
-            }
+            Write-Log -Level Error "VM-Shutdown in Runde $round nicht abgeschlossen: $_"
+            Write-Log -Level Warning 'Der ausstehende Host-Neustart wurde nicht ausgefuehrt und muss eingeplant werden.'
+            Invoke-VmShutdownFailure -VmNames $savedVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Context " in Runde $round" -RebootPending
             return 1
         }
         try {
@@ -1862,8 +2119,19 @@ $securityScriptPath = $PSCommandPath
 if ([string]::IsNullOrWhiteSpace($securityScriptPath)) {
     $securityScriptPath = Join-Path $script:ScriptDir 'Update-HyperVHost.ps1'
 }
+if ($RepairPermissions) {
+    try {
+        Repair-UpdatePermission -ScriptPath $securityScriptPath -WhatIf:$WhatIfPreference
+        exit 0
+    }
+    catch {
+        Write-Log -Level Error "Rechte konnten nicht gesetzt werden: $_"
+        exit 2
+    }
+}
+
 try {
-    Initialize-UpdateSecurity -ScriptPath $securityScriptPath -StateDirectory $StateDirectory -LogDirectory $LogDirectory -LogFile $script:LogFile -WhatIf:$WhatIfPreference | Out-Null
+    Initialize-UpdateSecurity -ScriptPath $securityScriptPath -StateDirectory $StateDirectory -LogDirectory $LogDirectory -WhatIf:$WhatIfPreference | Out-Null
 }
 catch {
     Write-Log -Level Error "Skript- oder State-Pfade sind nicht sicher ($_): Abschluss aus Sicherheitsgruenden."

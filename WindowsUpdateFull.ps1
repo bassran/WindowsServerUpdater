@@ -29,7 +29,10 @@ param(
     [ValidateRange(0, 43200)]
     [int]$UpdateTimeoutSeconds = 7200,
 
-    [switch]$PreviewOnly
+    [switch]$PreviewOnly,
+
+    # One-time setup: restrict the dedicated script folder, then exit.
+    [switch]$RepairPermissions
 )
 
 Set-StrictMode -Version Latest
@@ -196,6 +199,91 @@ function Test-UpdateAcl {
     return $systemFullControl -and $adminFullControl
 }
 
+function Get-UpdateNormalizedPath {
+    param([string]$Path)
+
+    $normalized = $Path.Trim().Replace('/', '\')
+    if ($normalized.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        $normalized = '\\' + $normalized.Substring(8)
+    }
+    elseif ($normalized.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
+        $normalized = $normalized.Substring(4)
+    }
+    $isAbsolute = $normalized -match '^(?:[A-Za-z]:|\\\\)' -and $normalized -notmatch '(?:^|\\)\.{1,2}(?:\\|$)'
+    if (-not $isAbsolute -and $env:OS -eq 'Windows_NT') {
+        # Resolves relative paths and '..' segments against the PowerShell location.
+        $normalized = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($normalized)
+    }
+    return $normalized.TrimEnd('\')
+}
+
+function Get-UpdateSharedLocationReason {
+    param([string]$Path)
+
+    foreach ($name in @('SystemRoot', 'ProgramFiles', 'ProgramData', 'PUBLIC')) {
+        if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+            throw "Umgebungsvariable $name fehlt; der Pfad kann nicht sicher geprueft werden."
+        }
+    }
+
+    $normalized = Get-UpdateNormalizedPath -Path $Path
+    if ($normalized -notmatch '^[A-Za-z]:\\[^\\]' -and $normalized -notmatch '^\\\\[^\\]+\\[^\\]+\\[^\\]') {
+        return 'Laufwerks- oder Freigabewurzel'
+    }
+    foreach ($exact in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramW6432, $env:ProgramData)) {
+        if (-not [string]::IsNullOrWhiteSpace($exact) -and $normalized -eq $exact.TrimEnd('\')) {
+            return 'gemeinsam genutzter Systemordner'
+        }
+    }
+    $trees = @($env:SystemRoot)
+    $public = $env:PUBLIC.TrimEnd('\')
+    $trees += $public.Substring(0, [Math]::Max(0, $public.LastIndexOf('\')))
+    foreach ($tree in $trees) {
+        if ([string]::IsNullOrWhiteSpace($tree)) {
+            continue
+        }
+        $treeRoot = $tree.TrimEnd('\')
+        if ($normalized -eq $treeRoot -or $normalized.StartsWith($treeRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            return "Ordner unterhalb von $treeRoot"
+        }
+    }
+    return ''
+}
+
+function Get-UpdateUntrustedWriter {
+    # Lists owners and identities other than SYSTEM, Administrators and
+    # TrustedInstaller that could change the object. Read access is accepted.
+    param($Acl)
+
+    $trustedSids = @(
+        'S-1-5-18'
+        'S-1-5-32-544'
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    )
+    # WriteData, AppendData, DeleteSubdirectoriesAndFiles, Delete,
+    # ChangePermissions, TakeOwnership, GENERIC_ALL, GENERIC_WRITE
+    $writeMask = 0x500D0046
+
+    $owner = $Acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    if ($trustedSids -notcontains $owner.Value) {
+        "Besitzer $($owner.Value)"
+    }
+    foreach ($rule in @($Acl.Access)) {
+        if ([string]$rule.AccessControlType -ne 'Allow') {
+            continue
+        }
+        $sid = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier])
+        # CREATOR OWNER (S-1-3-0) is only a template for new child objects.
+        if ($trustedSids -contains $sid.Value -or $sid.Value -eq 'S-1-3-0') {
+            continue
+        }
+        $rights = [int][System.Security.AccessControl.FileSystemRights]$rule.FileSystemRights
+        if (($rights -band $writeMask) -ne 0) {
+            "Schreibrecht $($sid.Value)"
+        }
+    }
+}
+
 function Protect-UpdatePath {
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -211,6 +299,14 @@ function Protect-UpdatePath {
     $aclTrusted = Test-UpdateAcl -Acl $acl
     if ($ownerTrusted -and $aclTrusted) {
         return $true
+    }
+    $sharedReason = Get-UpdateSharedLocationReason -Path $Path
+    if ($sharedReason -ne '') {
+        throw "Rechte von '$Path' werden nicht veraendert: $sharedReason."
+    }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Rechte von '$Path' werden nicht veraendert: Reparse Points sind nicht zulaessig."
     }
     if (-not $PSCmdlet.ShouldProcess($Path, 'Besitzer und ACL auf SYSTEM/Administratoren beschraenken')) {
         throw "Pfad '$Path' ist nicht ausreichend abgesichert; im WhatIf-Modus wird nichts geaendert."
@@ -239,22 +335,105 @@ function Protect-UpdatePath {
 }
 
 function Initialize-UpdateSecurity {
+    # Script and log folders are only checked. Permissions are replaced solely on
+    # files and folders that belong to this tool (mail credentials, state).
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [string]$ScriptPath,
         [string]$StateDirectory,
-        [string]$LogDirectory = '',
-        [string]$LogFile = ''
+        [string]$LogDirectory = ''
     )
 
     $scriptDirectory = Split-Path -Path $ScriptPath -Parent
+    foreach ($path in @($scriptDirectory, $ScriptPath)) {
+        $writers = @(Get-UpdateUntrustedWriter -Acl (Get-Acl -LiteralPath $path -ErrorAction Stop))
+        if ($writers.Count -eq 0) {
+            continue
+        }
+        $message = "'$path' ist fuer nicht vertrauenswuerdige Konten aenderbar ($($writers -join ', ')). Skript in einen eigenen Ordner legen und einmalig mit -RepairPermissions starten."
+        if (-not $WhatIfPreference) {
+            throw $message
+        }
+        Write-Log -Level Warning -Message "WhatIf: $message"
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($LogDirectory) -and $LogDirectory -ne $scriptDirectory -and (Test-Path -LiteralPath $LogDirectory)) {
+        $writers = @(Get-UpdateUntrustedWriter -Acl (Get-Acl -LiteralPath $LogDirectory -ErrorAction Stop))
+        if ($writers.Count -gt 0) {
+            Write-Log -Level Warning -Message "Log-Verzeichnis '$LogDirectory' ist fuer weitere Konten aenderbar ($($writers -join ', ')). Rechte werden nicht veraendert."
+        }
+    }
+
+    foreach ($fileName in @('mail_aes.key', 'mail_password.enc')) {
+        $path = Join-Path $scriptDirectory $fileName
+        if (-not (Test-Path -LiteralPath $path)) {
+            continue
+        }
+        if ($WhatIfPreference) {
+            if (-not (Test-UpdateAcl -Acl (Get-Acl -LiteralPath $path -ErrorAction Stop))) {
+                Write-Log -Level Warning -Message "WhatIf: Rechte von '$path' wuerden auf SYSTEM/Administratoren beschraenkt."
+            }
+            continue
+        }
+        Protect-UpdatePath -Path $path | Out-Null
+    }
+
+    $sharedReason = Get-UpdateSharedLocationReason -Path $StateDirectory
+    if ($sharedReason -ne '') {
+        throw "State-Verzeichnis '$StateDirectory' ist nicht zulaessig: $sharedReason."
+    }
+    if (-not (Test-Path -LiteralPath $StateDirectory)) {
+        if (-not $PSCmdlet.ShouldProcess($StateDirectory, 'State-Verzeichnis anlegen')) {
+            return $false
+        }
+        New-Item -ItemType Directory -Path $StateDirectory -Force -ErrorAction Stop | Out-Null
+    }
+
+    $statePaths = @($StateDirectory)
+    $stateFile = Join-Path $StateDirectory 'state.json'
+    if (Test-Path -LiteralPath $stateFile) {
+        $statePaths += $stateFile
+    }
+    foreach ($path in $statePaths) {
+        $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+        if ((Test-UpdateOwner -Acl $acl) -and (Test-UpdateAcl -Acl $acl)) {
+            continue
+        }
+        if ($WhatIfPreference) {
+            if (-not (Test-UpdateOwner -Acl $acl)) {
+                throw "Besitzer von '$path' ist nicht SYSTEM oder Administratoren. Zugriff aus Sicherheitsgruenden verweigert."
+            }
+            Write-Log -Level Warning -Message "WhatIf: Rechte von '$path' wuerden auf SYSTEM/Administratoren beschraenkt."
+            continue
+        }
+        if ($path -eq $StateDirectory) {
+            $foreignItems = @(Get-ChildItem -LiteralPath $StateDirectory -Force -ErrorAction Stop |
+                Where-Object { $_.Name -notmatch '^state(?:_[0-9a-f]{32}\.tmp|\.json)$' })
+            if ($foreignItems.Count -gt 0) {
+                throw "State-Verzeichnis '$StateDirectory' enthaelt fremde Dateien. Rechte werden nicht veraendert; bitte einen eigenen Ordner verwenden."
+            }
+        }
+        Protect-UpdatePath -Path $path -RequireTrustedOwner | Out-Null
+    }
+    return $true
+}
+
+function Repair-UpdatePermission {
+    # Explicit one-time setup (-RepairPermissions) for a dedicated script folder.
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$ScriptPath)
+
+    $scriptDirectory = Split-Path -Path $ScriptPath -Parent
+    $sharedReason = Get-UpdateSharedLocationReason -Path $scriptDirectory
+    if ($sharedReason -ne '') {
+        throw "Rechte von '$scriptDirectory' werden nicht veraendert: $sharedReason. Skript in einen eigenen Ordner verschieben, z. B. C:\Scripts."
+    }
+    if (-not $PSCmdlet.ShouldProcess($scriptDirectory, 'Zugriff auf SYSTEM/Administratoren beschraenken')) {
+        Write-Log -Message "WhatIf: Rechte von '$scriptDirectory' wurden NICHT veraendert."
+        return
+    }
+
     $paths = @($scriptDirectory, $ScriptPath)
-    if (-not [string]::IsNullOrWhiteSpace($LogDirectory) -and (Test-Path -LiteralPath $LogDirectory)) {
-        $paths += $LogDirectory
-    }
-    if (-not [string]::IsNullOrWhiteSpace($LogFile) -and (Test-Path -LiteralPath $LogFile)) {
-        $paths += $LogFile
-    }
     foreach ($fileName in @('mail_aes.key', 'mail_password.enc')) {
         $path = Join-Path $scriptDirectory $fileName
         if (Test-Path -LiteralPath $path) {
@@ -262,21 +441,9 @@ function Initialize-UpdateSecurity {
         }
     }
     foreach ($path in $paths) {
-        Protect-UpdatePath -Path $path -WhatIf:$WhatIfPreference | Out-Null
+        Protect-UpdatePath -Path $path | Out-Null
+        Write-Log -Message "Zugriff auf SYSTEM/Administratoren beschraenkt: $path"
     }
-
-    if (-not (Test-Path -LiteralPath $StateDirectory)) {
-        if (-not $PSCmdlet.ShouldProcess($StateDirectory, 'State-Verzeichnis anlegen')) {
-            return $false
-        }
-        New-Item -ItemType Directory -Path $StateDirectory -Force -ErrorAction Stop | Out-Null
-    }
-    Protect-UpdatePath -Path $StateDirectory -RequireTrustedOwner -WhatIf:$WhatIfPreference | Out-Null
-    $stateFile = Join-Path $StateDirectory 'state.json'
-    if (Test-Path -LiteralPath $stateFile) {
-        Protect-UpdatePath -Path $stateFile -RequireTrustedOwner -WhatIf:$WhatIfPreference | Out-Null
-    }
-    return $true
 }
 
 function Test-Admin {
@@ -305,8 +472,7 @@ function Test-RebootPending {
     try {
         $val = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue
         if ($val -and $val.PendingFileRenameOperations) {
-            Write-Log 'Reboot Pending: PendingFileRenameOperations gefunden.' 'VERBOSE'
-            return $true
+            Write-Log 'PendingFileRenameOperations gefunden; allein wird kein automatischer Neustart ausgefuehrt.' 'WARN'
         }
     }
     catch {
@@ -1454,8 +1620,19 @@ catch {
     exit 2
 }
 
+if ($RepairPermissions) {
+    try {
+        Repair-UpdatePermission -ScriptPath $scriptPath -WhatIf:$WhatIfPreference
+        exit 0
+    }
+    catch {
+        Write-Log "Rechte konnten nicht gesetzt werden: $_" 'ERROR'
+        exit 2
+    }
+}
+
 try {
-    Initialize-UpdateSecurity -ScriptPath $scriptPath -StateDirectory $StateDirectory -LogDirectory $scriptDir -LogFile $logFile -WhatIf:$WhatIfPreference | Out-Null
+    Initialize-UpdateSecurity -ScriptPath $scriptPath -StateDirectory $StateDirectory -LogDirectory $scriptDir -WhatIf:$WhatIfPreference | Out-Null
 }
 catch {
     Write-Log "Skript- oder State-Pfade sind nicht sicher ($_): Abschluss aus Sicherheitsgruenden." 'ERROR'
