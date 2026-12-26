@@ -1,4 +1,4 @@
-Describe 'Update allowlist policy' {
+﻿Describe 'Update allowlist policy' {
     BeforeAll {
         $script:Root = Join-Path $PSScriptRoot '..'
         $script:PolicyInvokers = @{}

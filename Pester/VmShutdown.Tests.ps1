@@ -134,7 +134,7 @@ return [pscustomobject]@{
         $result = & $script:ShutdownInvoker -VmNames @('VM1') -LeaveJobsRunning
         $result.ExitCode | Should -Be 1
         $result.ErrorMessage | Should -Match 'Timeout'
-        $result.ErrorMessage | Should -Match 'Recovery-State'
+        $result.ErrorMessage | Should -Match 'abgebrochen'
         $result.HardStopCalls.Count | Should -Be 0
     }
 

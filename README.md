@@ -28,10 +28,10 @@ Dieses Repository enthält zwei unabhängige Update-Skripte und unterstützende 
 
 ### Features
 
-- **Kontrolliertes VM-Herunterfahren**: Laufende VMs werden parallel per Gast-Shutdown mit einem gemeinsamen konfigurierbaren Timeout heruntergefahren (`-VmShutdownTimeoutSeconds`, Standard 600s). Zusätzlich wird der tatsächliche Hyper-V-Zustand geprüft. Bei Timeout oder einem Shutdown-Fehler bleiben Resume-Task und Recovery-State standardmäßig erhalten; ein erneuter Start stellt die gespeicherten VMs wieder her. Ein hartes Abschalten erfolgt nur mit ausdrücklich gesetztem `-AllowForceVmShutdown`.
+- **Kontrolliertes VM-Herunterfahren**: Laufende VMs werden parallel per Gast-Shutdown mit einem gemeinsamen konfigurierbaren Timeout heruntergefahren (`-VmShutdownTimeoutSeconds`, Standard 600s). Zusätzlich wird der tatsächliche Hyper-V-Zustand geprüft. Bei Timeout oder einem Shutdown-Fehler bricht das Skript standardmäßig ab, startet bereits gestoppte VMs sofort wieder und beobachtet alle VMs noch `-VmRecoveryWaitSeconds` (Standard 300s), falls eine hängende VM verspätet ausgeht. Resume-Task und Recovery-State bleiben bei unbekanntem VM-Status, fehlgeschlagener Wiederherstellung oder einem ausstehenden Host-Neustart im Resume-Pfad erhalten. Ein hartes Abschalten erfolgt nur mit ausdrücklich gesetztem `-AllowForceVmShutdown`.
 - **Windows Update über WUA-COM-API**: Kein externes Modul erforderlich. Ausgewählte Updates werden über die native `Microsoft.Update.Session`-COM-Schnittstelle zunächst heruntergeladen, während die VMs noch laufen. Nach dem VM-Shutdown installiert das Skript genau diese Update-IDs aus dem Cache. Beide Phasen laufen als Hintergrund-Job mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s).
 - **Multi-Reboot-Unterstützung**: Wenn Updates mehrere Neustarts erfordern (z. B. CBS/Servicing-Stack-Updates), setzt das Skript nach jedem Neustart automatisch über einen Boot-Scheduled-Task fort. Konfigurierbare maximale Runden (`-MaxRestartRounds`, Standard 3).
-- **Umfassende Neustart-Erkennung**: Prüft CBS (`RebootPending`, `PackagesPending`), Windows Update (`RebootRequired`), `PendingFileRenameOperations` und ausstehende Computernamen-Änderungen.
+- **Umfassende Neustart-Erkennung**: Prüft CBS (`RebootPending`, `PackagesPending`), Windows Update (`RebootRequired`) und ausstehende Computernamen-Änderungen. `PendingFileRenameOperations` wird nur als Warnung protokolliert und löst allein keinen Neustart aus.
 - **Zustandspersistenz**: Eine JSON-Zustandsdatei (`%ProgramData%\HyperVHostUpdate\state.json`) verfolgt die Phasen `Init`, `ReadyToInstall`, `VmShutdown`, `Install` und `RebootPending`. Der Resume-Task wird vor dem ersten VM-Shutdown angelegt. Abbrüche vor der Installation führen zur VM-Wiederherstellung; ein Abbruch während `Install` wird konservativ über den Resume-Pfad fortgesetzt.
 - **VM-Wiederherstellung**: Nach der Installation aller freigegebenen Updates werden die zuvor laufenden VMs neu gestartet. Einzelne Startfehler werden protokolliert, ohne die übrigen Starts abzubrechen.
 - **E-Mail-Benachrichtigung** (optional): Status-E-Mail mit Log-Datei als Anhang bei Abschluss oder Fehler.
@@ -42,6 +42,9 @@ Dieses Repository enthält zwei unabhängige Update-Skripte und unterstützende 
 ### Verwendung
 
 ```powershell
+# Einmalig: eigenen Skriptordner absichern
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-HyperVHost.ps1 -RepairPermissions
+
 # Probelauf (zeigt, was passieren würde)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-HyperVHost.ps1 -WhatIf
 
@@ -64,9 +67,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-HyperVHost.ps1 
 |-----------|----------|--------------|
 | `-MaxRestartRounds` | `3` | Maximale Anzahl Neustart-Zyklen (1–10) |
 | `-VmShutdownTimeoutSeconds` | `600` | Timeout für kontrolliertes VM-Herunterfahren in Sekunden (30–1800) |
+| `-VmRecoveryWaitSeconds` | `300` | Beobachtungszeit nach einem fehlgeschlagenen VM-Shutdown, in der ausgehende VMs wieder gestartet werden (0–1800) |
 | `-AllowForceVmShutdown` | `$false` | Erlaubt hartes Abschalten nach Timeout oder Shutdown-Fehler; ohne diesen Schalter bricht das Skript ab |
 | `-UpdateFilterString` | `'IsInstalled=0 and IsHidden=0'` | WUA-Suchfilter für Updates |
 | `-PreviewOnly` | `$false` | Nur suchen und Entscheidungen protokollieren; keine Installation, VMs, Neustarts, Tasks, State- oder E-Mail-Aktionen |
+| `-RepairPermissions` | `$false` | Einmalige Einrichtung: beschränkt den eigenen Skriptordner auf SYSTEM/Administratoren und beendet sich danach |
 | `-StateDirectory` | `%ProgramData%\HyperVHostUpdate` | Verzeichnis für die Zustandsdatei |
 | `-ResumeTaskName` | `HyperVHostUpdateResume` | Name des Boot-Scheduled-Tasks |
 | `-LogDirectory` | `<Skriptordner>\Logs` | Log-Dateiverzeichnis |
@@ -91,7 +96,7 @@ Wenn du den Update-Prozess manuell abbrechen musst:
 2. Lösche den Scheduled Task: `Unregister-ScheduledTask -TaskName 'HyperVHostUpdateResume' -Confirm:$false`
 3. Lösche die Zustandsdatei: `Remove-Item "$env:ProgramData\HyperVHostUpdate\state.json" -Force`
 
-Bei `UpdateTimeout` ist dieser manuelle Eingriff erforderlich; das Skript blockiert die automatische Fortsetzung und startet die VMs nicht selbst.
+Bei einem `UpdateTimeout` während der Installation ist dieser manuelle Eingriff erforderlich. Ein Timeout bereits beim Download vor der Installation entfernt Task und State automatisch; die VMs bleiben laufen und ein erneuter Start ist möglich.
 
 ---
 
@@ -115,9 +120,10 @@ Zustandsbasierte Ausführung mit bedarfsabhängigen Neustarts:
 
 1. Kopiere `Setup-MailPassword.ps1`, `WindowsUpdateFull.ps1` und `WindowsUpdateFull_Starter.cmd` in denselben Ordner auf dem Zielsystem (z. B. `C:\Scripts`)
 2. Führe `Setup-MailPassword.ps1` als Administrator aus, um die verschlüsselten Passwortdateien zu erstellen
-3. Bearbeite den **SMTP-Konfigurationsabschnitt** in `WindowsUpdateFull.ps1` (Server, Port, Absender, Empfänger)
-4. Führe `WindowsUpdateFull_Starter.cmd` als Administrator aus (oder direkt: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1`)
-5. Warte auf die Status-E-Mail
+3. Sichere den Ordner einmalig als Administrator ab: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1 -RepairPermissions`
+4. Bearbeite den **SMTP-Konfigurationsabschnitt** in `WindowsUpdateFull.ps1` (Server, Port, Absender, Empfänger)
+5. Führe `WindowsUpdateFull_Starter.cmd` als Administrator aus (oder direkt: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1`)
+6. Warte auf die Status-E-Mail
 
 Es ist keine Installation von PowerShell-Modulen (z. B. PSWindowsUpdate) oder des NuGet-Paketproviders erforderlich – das Skript verwendet ausschließlich die native WUA-COM-API.
 
@@ -140,6 +146,7 @@ Es ist keine Installation von PowerShell-Modulen (z. B. PSWindowsUpdate) oder de
 | `-UpdateFilterString` | `'IsInstalled=0 and IsHidden=0'` | WUA-Suchfilter für Updates |
 | `-UpdateTimeoutSeconds` | `7200` | Timeout für den Windows-Update-Job in Sekunden (0–43200) |
 | `-PreviewOnly` | `$false` | Nur suchen und Entscheidungen protokollieren; keine Installation, Neustarts, Tasks, State-, Cleanup-, Adapter- oder E-Mail-Aktionen |
+| `-RepairPermissions` | `$false` | Einmalige Einrichtung: beschränkt den eigenen Skriptordner auf SYSTEM/Administratoren und beendet sich danach |
 | `-WhatIf` | `$false` | Probelauf ohne Installationen, Neustarts, Task- oder State-Änderungen |
 
 Ein abschließender Netzwerkadapter-Neustart ist optional und wird nur für explizit benannte Adapter ausgeführt. Beispiel in einer administrativen PowerShell:
@@ -167,14 +174,14 @@ Beide Skripte verwenden dieselbe Allowlist-Logik und die native WUA-COM-API (`Mi
 
 - **Allowlist:** Freigegeben sind Sicherheits-/kritische Updates, Servicing-Stack-Updates, kumulative Qualitätsupdates und Quality Rollups sowie .NET-Updates. Treiber, Previews sowie Feature-Upgrades und Feature Packs werden ausgeschlossen.
 - **Kategorisierung:** Die sprachunabhängige Auswahl erfolgt primär über WUA-`CategoryID`-GUIDs; englische und deutsche Kategorienamen dienen als Fallback. Die Security-/Critical-Kategorie hat Vorrang vor dem Wort `Driver` im Titel, die echte `Drivers`-Kategorie bleibt dagegen immer ausgeschlossen. Bei `Updates` und `Update Rollups` muss zusätzlich der Titel zur Quality-Allowlist passen. Updates ohne erkennbare freigegebene Kategorie werden mit Begründung im Log übersprungen.
-- **Skript- und State-Sicherheit:** Skript-, Log-, Mailschlüssel- und State-Pfade werden auf FullControl ausschließlich für SYSTEM und Administratoren beschränkt. Vor dem Lesen wird der State-Besitzer geprüft; ein nicht vertrauenswürdiger Besitzer führt zum Abbruch. Unsichere Pfade werden im normalen Lauf repariert, unter `-WhatIf` jedoch nicht verändert und stattdessen abgelehnt. Ein dedizierter Skriptordner wird empfohlen.
+- **Skript- und State-Sicherheit:** Der Resume-Task läuft als SYSTEM, deshalb dürfen nur SYSTEM und Administratoren den Skriptordner ändern; Leserechte für andere sind erlaubt. Das Skript prüft das bei jedem Lauf und bricht sonst mit Exitcode 2 ab, ohne Rechte zu ändern. Lege es in einen eigenen Ordner und führe es einmalig mit `-RepairPermissions` aus. Dabei werden Laufwerkswurzeln, `%SystemRoot%`, `%ProgramFiles%`, `%ProgramData%`, Benutzerprofile und Reparse Points immer abgelehnt. Automatisch beschränkt werden nur die eigenen Dateien: Mailschlüssel, Mailpasswort und das State-Verzeichnis (sofern es keine fremden Dateien enthält). Für ein beschreibbares Log-Verzeichnis gibt es nur eine Warnung. Unter `-WhatIf` werden unsichere Skriptpfade nur als Warnung gemeldet.
 - **Update-Quelle und WSUS:** Beide Skripte setzen `IUpdateSearcher.Online = $true` und konfigurieren keinen WSUS-Server. Prüfe in WSUS-Umgebungen vor dem produktiven Einsatz mit `-PreviewOnly`, welche Updates die konfigurierte WUA-Quelle liefert.
 - **Nicht enthalten:** Definition Updates wie Defender-Signaturen sowie das Malicious Software Removal Tool (MSRT) sind nicht ausdrücklich freigegeben und werden von der aktuellen Allowlist nicht installiert.
 - **`-PreviewOnly`:** Suche und Protokollierung der `ALLOW`-/`SKIP`-Entscheidungen ohne Installation, Neustart, VM-, Task-, State-, Cleanup-, Adapter- oder E-Mail-Aktionen.
 - **Suchfilter:** Über `-UpdateFilterString` kann der WUA-Suchfilter angepasst werden (Standard: `IsInstalled=0 and IsHidden=0`).
 - **Timeout:** Die Update-Suche und -Installation läuft als Hintergrund-Job mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s), damit ein hängender WUA-Dienst das Skript nicht blockieren kann.
 - **Ergebnisbewertung:** Suche, Download und Installation werden jeweils über das Gesamtergebnis und die Einzelergebnisse aller ausgewählten Updates bewertet (`GetUpdateResult(index)`). Als installiert zählen nur Updates mit `orcSucceeded` und ohne fehlerhaften HRESULT. Positive `WU_S_*`-HRESULTs werden nicht pauschal als Fehler behandelt; Warn- und Pending-Sonderfälle wie `WU_S_UPDATE_ERROR` werden konservativ bewertet.
-- **Konservative Fehlerbehandlung:** Bei Teilerfolgen, fehlenden oder widersprüchlichen Ergebnissen gibt es keinen OK-Abschluss und keinen automatischen Neustart. Nach einem Timeout oder unklarem WUA-Status blockiert der Zustand `UpdateTimeout` die automatische Fortsetzung; bei Hyper-V werden dann auch keine VMs automatisch gestartet.
+- **Konservative Fehlerbehandlung:** Bei Teilerfolgen, fehlenden oder widersprüchlichen Ergebnissen gibt es keinen OK-Abschluss und keinen automatischen Neustart. Nach einem Timeout oder unklarem WUA-Status während der Installation blockiert der Zustand `UpdateTimeout` die automatische Fortsetzung; bei Hyper-V werden dann auch keine VMs automatisch gestartet. Ein Download-Timeout vor der Installation blockiert beim Hyper-V-Skript keinen erneuten Start.
 
 ### Exitcodes
 
@@ -184,9 +191,9 @@ Beide Skripte verwenden dieselbe Allowlist-Logik und die native WUA-COM-API (`Mi
 | `1` | Suche, Download oder Installation fehlgeschlagen beziehungsweise abgebrochen |
 | `2` | Aufruf- oder Voraussetzungfehler, beispielsweise fehlende Admin-Rechte, parallele Instanz oder ungültiger State |
 | `3` | Teilerfolg oder unklares Ergebnis, beispielsweise `orcSucceededWithErrors` oder fehlende Einzelergebnisse |
-| `4` | Timeout oder unklarer WUA-Installationszustand; automatische Fortsetzung ist blockiert |
+| `4` | Timeout oder unklarer WUA-Zustand; nach einem Installations-Timeout ist die automatische Fortsetzung blockiert |
 
-Nach `UpdateTimeout` müssen WUA-Zustand und bei Hyper-V die VMs manuell geprüft werden. Vor einem neuen Lauf sind der jeweilige Resume-Task und die Zustandsdatei nach dieser Prüfung zu entfernen.
+Nach einem `UpdateTimeout` während der Installation müssen WUA-Zustand und bei Hyper-V die VMs manuell geprüft werden. Vor einem neuen Lauf sind der jeweilige Resume-Task und die Zustandsdatei nach dieser Prüfung zu entfernen. Nach einem Download-Timeout vor der Installation sind beim Hyper-V-Skript keine manuellen Cleanup-Schritte nötig.
 
 ### Pester-Tests
 
@@ -271,10 +278,10 @@ This repository contains two independent update scripts and supporting tools:
 
 ### Features
 
-- **Graceful VM shutdown**: Running VMs are shut down in parallel via guest OS shutdown with one shared configurable timeout (`-VmShutdownTimeoutSeconds`, default 600s). The actual Hyper-V state is verified as well. On timeout or shutdown failure, the resume task and recovery state are preserved by default; a subsequent start restores the saved VMs. VMs are forcefully turned off only when `-AllowForceVmShutdown` is explicitly specified.
+- **Graceful VM shutdown**: Running VMs are shut down in parallel via guest OS shutdown with one shared configurable timeout (`-VmShutdownTimeoutSeconds`, default 600s). The actual Hyper-V state is verified as well. On timeout or shutdown failure, the script aborts by default, restarts already stopped VMs at once, and watches all VMs for another `-VmRecoveryWaitSeconds` (default 300s) in case a hanging VM powers off late. The resume task and recovery state are preserved for an unknown VM status, a failed restore, or a pending host reboot in the resume path. VMs are forcefully turned off only when `-AllowForceVmShutdown` is explicitly specified.
 - **Windows Update via WUA COM API**: No external module required. Selected updates are downloaded through the native `Microsoft.Update.Session` COM interface while VMs are still running. After the VM shutdown, exactly those update IDs are installed from cache. Both phases run as background jobs with configurable timeout (`-UpdateTimeoutSeconds`, default 7200s).
 - **Multi-reboot support**: If updates require multiple reboots (e.g., CBS/servicing stack updates), the script automatically continues after each reboot via a boot scheduled task. Configurable maximum rounds (`-MaxRestartRounds`, default 3).
-- **Comprehensive reboot detection**: Checks CBS (`RebootPending`, `PackagesPending`), Windows Update (`RebootRequired`), `PendingFileRenameOperations`, and pending computer name changes.
+- **Comprehensive reboot detection**: Checks CBS (`RebootPending`, `PackagesPending`), Windows Update (`RebootRequired`), and pending computer name changes. `PendingFileRenameOperations` only logs a warning and does not trigger a reboot by itself.
 - **State persistence**: A JSON state file (`%ProgramData%\HyperVHostUpdate\state.json`) tracks the phases `Init`, `ReadyToInstall`, `VmShutdown`, `Install`, and `RebootPending`. The resume task is created before the first VM shutdown. Interruptions before installation trigger VM recovery; an interruption during `Install` conservatively continues through the resume path.
 - **VM restore**: After all allowlisted updates are installed, previously running VMs are restarted. Individual VM start failures are logged without aborting the remaining restores.
 - **Email notification** (optional): Status email with log file attached on completion or failure.
@@ -285,6 +292,9 @@ This repository contains two independent update scripts and supporting tools:
 ### Usage
 
 ```powershell
+# Once: secure the dedicated script folder
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-HyperVHost.ps1 -RepairPermissions
+
 # Dry run (shows what would happen)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-HyperVHost.ps1 -WhatIf
 
@@ -307,9 +317,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-HyperVHost.ps1 
 |-----------|---------|-------------|
 | `-MaxRestartRounds` | `3` | Maximum number of reboot cycles (1–10) |
 | `-VmShutdownTimeoutSeconds` | `600` | Graceful VM shutdown timeout in seconds (30–1800) |
+| `-VmRecoveryWaitSeconds` | `300` | Observation time after a failed VM shutdown during which VMs that power off are restarted (0–1800) |
 | `-AllowForceVmShutdown` | `$false` | Allows forceful shutdown after timeout or shutdown failure; without this switch, the script aborts |
 | `-UpdateFilterString` | `'IsInstalled=0 and IsHidden=0'` | WUA search filter for updates |
 | `-PreviewOnly` | `$false` | Search and log decisions only; no installation, VM, reboot, task, state, or email actions |
+| `-RepairPermissions` | `$false` | One-time setup: restricts the dedicated script folder to SYSTEM/Administrators, then exits |
 | `-StateDirectory` | `%ProgramData%\HyperVHostUpdate` | Directory for the state file |
 | `-ResumeTaskName` | `HyperVHostUpdateResume` | Name of the boot scheduled task |
 | `-LogDirectory` | `<script dir>\Logs` | Log file directory |
@@ -334,7 +346,7 @@ If you need to abort the update process manually:
 2. Delete the scheduled task: `Unregister-ScheduledTask -TaskName 'HyperVHostUpdateResume' -Confirm:$false`
 3. Delete the state file: `Remove-Item "$env:ProgramData\HyperVHostUpdate\state.json" -Force`
 
-After `UpdateTimeout`, this manual intervention is required; the script blocks automatic continuation and does not start the VMs itself.
+After an `UpdateTimeout` during installation, this manual intervention is required. A timeout during the earlier download removes the task and state automatically; the VMs keep running and a new start is possible.
 
 ---
 
@@ -358,9 +370,10 @@ State-based execution with needs-based reboots:
 
 1. Copy `Setup-MailPassword.ps1`, `WindowsUpdateFull.ps1`, and `WindowsUpdateFull_Starter.cmd` into the same folder on the target server (e.g., `C:\Scripts`)
 2. Run `Setup-MailPassword.ps1` as administrator to create the encrypted password files
-3. Edit the **SMTP configuration** section in `WindowsUpdateFull.ps1` (server, port, sender, recipient)
-4. Run `WindowsUpdateFull_Starter.cmd` as administrator (or directly: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1`)
-5. Wait for the status email
+3. Secure the folder once as administrator: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1 -RepairPermissions`
+4. Edit the **SMTP configuration** section in `WindowsUpdateFull.ps1` (server, port, sender, recipient)
+5. Run `WindowsUpdateFull_Starter.cmd` as administrator (or directly: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1`)
+6. Wait for the status email
 
 No installation of PowerShell modules (e.g., PSWindowsUpdate) or the NuGet package provider is required – the script uses only the native WUA COM API.
 
@@ -383,6 +396,7 @@ No installation of PowerShell modules (e.g., PSWindowsUpdate) or the NuGet packa
 | `-UpdateFilterString` | `'IsInstalled=0 and IsHidden=0'` | WUA search filter for updates |
 | `-UpdateTimeoutSeconds` | `7200` | Timeout for the Windows Update job in seconds (0–43200) |
 | `-PreviewOnly` | `$false` | Search and log decisions only; no installation, reboot, task, state, cleanup, adapter, or email actions |
+| `-RepairPermissions` | `$false` | One-time setup: restricts the dedicated script folder to SYSTEM/Administrators, then exits |
 | `-WhatIf` | `$false` | Dry run without installations, reboots, task changes, or state changes |
 
 A final network adapter restart is optional and runs only for explicitly named adapters. Example in an administrative PowerShell:
@@ -410,14 +424,14 @@ Both scripts use the same allowlist logic and the native WUA COM API (`Microsoft
 
 - **Allowlist:** Security/critical updates, servicing-stack updates, cumulative quality updates and quality rollups, and .NET updates are allowed. Drivers, previews, feature upgrades, and feature packs are excluded.
 - **Categorization:** Selection primarily uses language-independent WUA `CategoryID` GUIDs; English and German category names are fallbacks. Security/Critical classification takes precedence over the word `Driver` in the title, while the actual `Drivers` classification remains excluded. `Updates` and `Update Rollups` additionally require an allowlisted quality title. Updates without a recognized allowlisted category are skipped with a logged reason.
-- **Script and state security:** Script, log, mail-key, and state paths are restricted to FullControl for SYSTEM and Administrators only. The state owner is verified before reading; an untrusted owner aborts the run. Insecure paths are repaired during normal runs but are rejected rather than changed under `-WhatIf`. A dedicated script folder is recommended.
+- **Script and state security:** The resume task runs as SYSTEM, so only SYSTEM and Administrators may modify the script folder; read access for others is fine. The script checks this on every run and otherwise aborts with exit code 2 without changing permissions. Put it into a dedicated folder and run it once with `-RepairPermissions`. Drive roots, `%SystemRoot%`, `%ProgramFiles%`, `%ProgramData%`, user profiles, and reparse points are always rejected. Only the tool's own files are restricted automatically: mail key, mail password, and the state directory (unless it contains foreign files). A writable log directory only causes a warning. Under `-WhatIf`, insecure script paths are reported as warnings only.
 - **Update source and WSUS:** Both scripts set `IUpdateSearcher.Online = $true` and do not configure a WSUS server. In WSUS environments, use `-PreviewOnly` before production to verify which updates the configured WUA source returns.
 - **Not included:** Definition Updates such as Defender signatures and the Malicious Software Removal Tool (MSRT) are not explicitly allowlisted and are not installed by the current policy.
 - **`-PreviewOnly`:** Searches and logs `ALLOW`/`SKIP` decisions without installation, reboot, VM, task, state, cleanup, adapter, or email actions.
 - **Search filter:** The WUA search filter can be customized via `-UpdateFilterString` (default: `IsInstalled=0 and IsHidden=0`).
 - **Timeout:** Update search and installation run as a background job with a configurable timeout (`-UpdateTimeoutSeconds`, default 7200s) so that a hanging WUA service cannot block the script.
 - **Result evaluation:** Search, download, and installation are evaluated using both the overall result and the individual result of every selected update (`GetUpdateResult(index)`). Only updates with `orcSucceeded` and no failing HRESULT count as installed. Positive `WU_S_*` HRESULTs are not blanket-treated as errors; warning and pending special cases such as `WU_S_UPDATE_ERROR` are evaluated conservatively.
-- **Conservative failure handling:** Partial success, missing results, or contradictory results never produce an OK completion or an automatic reboot. After a timeout or unclear WUA state, the `UpdateTimeout` state blocks automatic continuation; on Hyper-V, VMs are not started automatically either.
+- **Conservative failure handling:** Partial success, missing results, or contradictory results never produce an OK completion or an automatic reboot. After a timeout or unclear WUA state during installation, the `UpdateTimeout` state blocks automatic continuation; on Hyper-V, VMs are not started automatically either. A download timeout before installation does not block a new Hyper-V script start.
 
 ### Exit codes
 
@@ -427,9 +441,9 @@ Both scripts use the same allowlist logic and the native WUA COM API (`Microsoft
 | `1` | Search, download, or installation failed or was aborted |
 | `2` | Invocation or prerequisite error, such as missing administrator rights, a parallel instance, or invalid state |
 | `3` | Partial success or unclear result, such as `orcSucceededWithErrors` or missing individual results |
-| `4` | Timeout or unclear WUA installation state; automatic continuation is blocked |
+| `4` | Timeout or unclear WUA state; automatic continuation is blocked after an installation timeout |
 
-After `UpdateTimeout`, manually verify the WUA state and, on Hyper-V, the VMs. Before a new run, remove the respective resume task and state file after this verification.
+After an `UpdateTimeout` during installation, manually verify the WUA state and, on Hyper-V, the VMs. Before a new run, remove the respective resume task and state file after this verification. After a download timeout before installation, no manual Hyper-V cleanup is required.
 
 ### Pester tests
 
