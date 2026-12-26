@@ -2,7 +2,7 @@
 # ======================================================================================================
 #  WindowsUpdateFull.ps1
 # .SYNOPSIS: Performs a state-based Windows system update with resume handling.
-#            Installs only allowlisted security and quality updates via the
+#            Installs only allowlisted Microsoft updates via the
 #            native WUA COM API (no external module required). Restarts only
 #            when pending, and a status email is sent to the specified recipient.
 # .REQUIRES: Windows 10 Version 1809 or higher, Windows Server 2019 or higher, PowerShell 5.1 or higher
@@ -568,6 +568,7 @@ function Get-UpdatePolicyDecision {
     $previewPattern = '(?i)\b(?:preview\w*|vorabversion\w*|vorschau\w*|insider\s+preview)\b'
     $driverPattern = '(?i)\b(?:driver|treiber)\w*\b'
     $featurePattern = '(?i)\b(?:feature\s+update|feature\s+upgrade|feature\s+pack|funktionsupdate\w*|upgrade\w*)\b'
+    $microsoftProductPattern = '^(?:microsoft(?:\s|$)|windows(?:\s|$)|office(?:\s|$)|sql\s+server(?:\s|$)|exchange(?:\s+server|\s+online)?(?:\s|$)|sharepoint(?:\s|$)|visual\s+studio(?:\s|$)|\.net(?:\s|$)|azure(?:\s|$)|dynamics(?:\s|$)|skype\s+for\s+business(?:\s|$)|onedrive(?:\s|$)|edge(?:\s|$))'
     $qualityPattern = '(?i)(servicing[ -]stack|wartungs[ -]?stack|cumulative\s+update|kumulatives\s+update|quality\s+update|qualit(?:\u00e4|ae)tsupdate|monthly\s+quality|monthly\s+rollup|update\s+rollup|security\s+only\s+update|security\s+monthly|\.NET\s+Framework\b|\.NET\s+(?:Core|Desktop\s+Runtime|Runtime)\b|\.NET\s*\d|security\s+update|sicherheitsupdate|critical\s+update|kritisches\s+update)'
 
     $securityCategoryIds = @('0FA1201D-4330-4FA8-8AE9-B877473B6441', 'E6CF1350-C01B-414D-A61F-263D14D133B4')
@@ -600,6 +601,10 @@ function Get-UpdatePolicyDecision {
     $featureCategory = @($categories | Where-Object {
         $featureCategoryIds -contains $_.Id -or $featureCategoryNames -contains $_.NormalizedName
     } | Select-Object -First 1)
+    $microsoftProduct = @($categories | Where-Object {
+        $_.NormalizedName -match $microsoftProductPattern
+    } | Select-Object -First 1)
+    $microsoftUpdate = $microsoftProduct.Count -gt 0
 
     $isAllowed = $false
     $reason = ''
@@ -621,6 +626,10 @@ function Get-UpdatePolicyDecision {
     }
     elseif ($title -match $driverPattern) {
         $reason = 'Denied: drivers are excluded.'
+    }
+    elseif ($microsoftUpdate) {
+        $isAllowed = $true
+        $reason = "Allowed: Microsoft product category '$($microsoftProduct[0].Name)'."
     }
     elseif ($generalCategory.Count -gt 0 -or $rollupCategory.Count -gt 0) {
         if ($title -match $qualityPattern) {
