@@ -24,6 +24,7 @@ param(
     [bool]$UpdateRebootRequired = $false,
     [int]$Round = 0,
     [bool]$CleanupSucceeds = $true,
+    [bool]$HyperVReady = $true,
     [switch]$FailShutdown
 )
 $script:CallLog = [System.Collections.Generic.List[string]]::new()
@@ -42,6 +43,7 @@ $ResumeTaskName = 'Task'
 $UpdateFilterString = 'IsInstalled=0'
 $UpdateTimeoutSeconds = 7200
 $StartupDelaySeconds = 0
+$HyperVReadyTimeoutSeconds = 300
 $VmShutdownTimeoutSeconds = 600
 $SendEmail = $false
 $SmtpServer = ''
@@ -64,6 +66,11 @@ function Get-EffectiveEmailConfig {
 function Write-UpdateState {
     param($State)
     $script:CallLog.Add("State=$($State.Phase)")
+}
+function Wait-ForHyperVReady {
+    param([int]$TimeoutSeconds, [string[]]$RequiredVmNames = @())
+    $script:CallLog.Add("Ready=$HyperVReady")
+    return $HyperVReady
 }
 function Test-RebootPending {
     return $RebootPending
@@ -131,6 +138,17 @@ return [pscustomobject]@{
             $definitions['Invoke-Resume'].Extent.Text + [Environment]::NewLine +
             $suffix
         )
+    }
+
+    It 'preserves state without VM or update actions when Hyper-V is not ready' {
+        $result = & $script:ResumeInvoker -Phase 'RebootPending' -HyperVReady $false
+        $result.ExitCode | Should -Be 1
+        $result.StatePhase | Should -Be 'RebootPending'
+        $result.Calls | Should -Contain 'Ready=False'
+        $result.Calls | Should -Not -Contain 'VmShutdown'
+        $result.Calls | Should -Not -Contain 'Restart'
+        ($result.Calls -match '^Install=').Count | Should -Be 0
+        ($result.Calls -match '^Cleanup').Count | Should -Be 0
     }
 
     It 'uses saved update IDs when recovering an interrupted installation' {

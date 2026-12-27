@@ -1177,6 +1177,7 @@ function Invoke-WuaUpdateJob {
     ) -join [Environment]::NewLine)
     $jobArguments = @($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, ($RequiredUpdateIds -join ','), [bool]$SkipDownload, $policyInitialization.ToString())
 
+    $jobClock = [System.Diagnostics.Stopwatch]::StartNew()
     $job = Start-Job -Name 'WindowsUpdateFull_WUA' -ScriptBlock {
         param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, [string]$RequiredUpdateIdsText, [bool]$SkipDownload, [string]$PolicyInitializationText)
         . ([scriptblock]::Create($PolicyInitializationText))
@@ -1387,9 +1388,13 @@ function Invoke-WuaUpdateJob {
             }
         }
     } -ArgumentList $jobArguments
+    Write-Log -Level Verbose -Message ("WUA-Job {0}: Start-Job-Dauer={1:F3}s." -f $job.Id, $jobClock.Elapsed.TotalSeconds)
+    $waitStartElapsed = $jobClock.Elapsed.TotalSeconds
 
     try {
         $done = Wait-Job -Job $job -Timeout $TimeoutSeconds
+        $waitElapsed = $jobClock.Elapsed.TotalSeconds - $waitStartElapsed
+        Write-Log -Level Verbose -Message ("WUA-Job {0}: Wait-Job-Dauer={1:F3}s; Done={2}; JobState={3}." -f $job.Id, $waitElapsed, [bool]$done, $job.State)
         if (-not $done) {
             Write-Log -Level Error -Message "Windows Update: Timeout nach ${TimeoutSeconds}s ueberschritten - Job wird abgebrochen."
             $timeoutResult = New-WuaUpdateResult -PreviewOnly $PreviewOnly
@@ -1404,6 +1409,11 @@ function Invoke-WuaUpdateJob {
             throw 'Windows Update: Job hat kein Ergebnis geliefert.'
         }
         return $result
+    }
+    catch {
+        $waitElapsed = $jobClock.Elapsed.TotalSeconds - $waitStartElapsed
+        Write-Log -Level Error -Message ("WUA-Job {0}: Wait/Receive nach {1:F3}s fehlgeschlagen: {2}" -f $job.Id, $waitElapsed, $_)
+        throw
     }
     finally {
         Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
