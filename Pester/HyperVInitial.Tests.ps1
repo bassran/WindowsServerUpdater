@@ -21,6 +21,7 @@ param(
     [object[]]$UpdateResults,
     [bool]$CleanupSucceeds = $true,
     [string[]]$RunningVms = @('VM1'),
+    [string[]]$StoppedVms = $null,
     [switch]$FailTask,
     [switch]$FailShutdown,
     [switch]$FailRestart,
@@ -29,6 +30,7 @@ param(
 $script:CallLog = [System.Collections.Generic.List[string]]::new()
 $script:ResultIndex = 0
 $script:State = $null
+$script:LastState = $null
 $script:ScriptDir = 'C:\Scripts'
 $script:LogFile = 'C:\Scripts\Logs\test.log'
 $MaxRestartRounds = 3
@@ -56,6 +58,7 @@ function Write-Log {
 }
 function Write-UpdateState {
     param($State)
+    $script:LastState = $State
     $script:CallLog.Add("State=$($State.Phase)")
 }
 function Invoke-WindowsUpdate {
@@ -84,6 +87,8 @@ function Invoke-VmShutdown {
     param([int]$TimeoutSeconds, [switch]$AllowForceVmShutdown, [hashtable]$EmailConfig)
     $script:CallLog.Add('VmShutdown')
     if ($FailShutdown) { throw 'Mock shutdown failure' }
+    if ($null -ne $StoppedVms) { return $StoppedVms }
+    return $RunningVms
 }
 function Invoke-VmShutdownFailure {
     param([string[]]$VmNames, [string]$TaskName, [hashtable]$EmailConfig, [string]$Context = '')
@@ -99,13 +104,18 @@ function Invoke-HyperVCleanup {
         [string]$TaskName,
         [hashtable]$EmailConfig,
         [string]$Subject,
-        [switch]$RestoreVms
+        [switch]$RestoreVms,
+        [switch]$ResetNetworkAdapters,
+        [object]$NetworkResetState
     )
     if ($RestoreVms) {
         $script:CallLog.Add("CleanupRestore=$($VmNames -join ';')")
     }
     else {
         $script:CallLog.Add('Cleanup')
+    }
+    if ($ResetNetworkAdapters) {
+        $script:CallLog.Add("NetworkReset=$(@($NetworkResetState.NetworkResetPending) -join ';')")
     }
     return $CleanupSucceeds
 }
@@ -125,13 +135,18 @@ $exitCode = Invoke-Initial -WhatIf:$WhatIf
 return [pscustomobject]@{
     ExitCode = $exitCode
     Calls = @($script:CallLog)
+    NetworkResetPending = @($script:LastState.NetworkResetPending)
 }
 '@
-        $script:InitialInvoker = [scriptblock]::Create(
-            $prefix + [Environment]::NewLine +
-            $definitions['Invoke-Initial'].Extent.Text + [Environment]::NewLine +
+        $script:InitialInvoker = [scriptblock]::Create((@(
+            $prefix
+            $definitions['Get-HyperVObjectProperty'].Extent.Text
+            $definitions['Set-HyperVObjectProperty'].Extent.Text
+            $definitions['Get-NetworkResetPendingVmNames'].Extent.Text
+            $definitions['Merge-NetworkResetPendingVmNames'].Extent.Text
+            $definitions['Invoke-Initial'].Extent.Text
             $suffix
-        )
+        ) -join [Environment]::NewLine))
 
         $recoveryPrefix = @'
 param([string]$Phase)
@@ -235,6 +250,18 @@ return [pscustomobject]@{
         $result.Calls | Should -Contain 'CleanupRestore=VM1'
     }
 
+    It 'marks only stopped saved VMs for the final network reconnect' {
+        $updateId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
+        $result = & $script:InitialInvoker -RunningVms @('VM1', 'VM2') -StoppedVms @('VM1', 'NEWVM') -UpdateResults @(
+            (New-InitialUpdateResult -SelectedUpdateIds @($updateId)),
+            (New-InitialUpdateResult -SelectedUpdateIds @($updateId))
+        )
+        $result.ExitCode | Should -Be 0
+        $result.NetworkResetPending | Should -Be @('VM1')
+        $result.Calls | Should -Contain 'NetworkReset=VM1'
+        $result.Calls | Should -Not -Contain 'NetworkReset=VM1;NEWVM'
+    }
+
     It 'returns failure when final VM restore cleanup fails' {
         $updateId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
         $result = & $script:InitialInvoker -UpdateResults @(
@@ -276,6 +303,7 @@ return [pscustomobject]@{
         $result.ExitCode | Should -Be 1
         $result.Calls | Should -Contain 'Restart'
         $result.Calls | Should -Contain 'CleanupRestore=VM1'
+        ($result.Calls -match '^NetworkReset=').Count | Should -Be 0
     }
 
     It 'does not change tasks, state, VMs, or updates under WhatIf' {

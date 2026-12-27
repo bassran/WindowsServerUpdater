@@ -92,8 +92,9 @@ function Send-LogByMail {
 
 $exitCode = 0
 $errorMessage = ''
+$stoppedVms = @()
 try {
-    Invoke-VmShutdown -TimeoutSeconds 30 -AllowForceVmShutdown:$AllowForce -EmailConfig @{ SendEmail = $false } -WhatIf:$WhatIf
+    $stoppedVms = @(Invoke-VmShutdown -TimeoutSeconds 30 -AllowForceVmShutdown:$AllowForce -EmailConfig @{ SendEmail = $false } -WhatIf:$WhatIf)
 }
 catch {
     $exitCode = 1
@@ -102,6 +103,7 @@ catch {
 return [pscustomobject]@{
     ExitCode = $exitCode
     ErrorMessage = $errorMessage
+    StoppedVms = @($stoppedVms)
     StartCalls = @($script:StartCalls)
     HardStopCalls = @($script:HardStopCalls)
     WaitCalls = @($script:WaitCalls)
@@ -121,6 +123,10 @@ return [pscustomobject]@{
         $result.WaitCalls.Count | Should -Be 1
         $result.WaitCalls[0] | Should -Be 3
         $result.HardStopCalls.Count | Should -Be 0
+        $result.StoppedVms.Count | Should -Be 3
+        $result.StoppedVms | Should -Contain 'VM1'
+        $result.StoppedVms | Should -Contain 'VM2'
+        $result.StoppedVms | Should -Contain 'VM3'
     }
 
     It 'accepts an Off VM even when its job is still running' {
@@ -142,5 +148,6 @@ return [pscustomobject]@{
         $result = & $script:ShutdownInvoker -VmNames @('VM1') -LeaveJobsRunning -AllowForce
         $result.ExitCode | Should -Be 0
         $result.HardStopCalls | Should -Contain 'VM1'
+        $result.StoppedVms | Should -Be @('VM1')
     }
 }
