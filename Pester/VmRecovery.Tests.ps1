@@ -17,7 +17,7 @@ Describe 'Hyper-V recovery after a failed VM shutdown' {
 
         # The clock only advances through Start-Sleep, so the tests do not wait.
         $prefix = @'
-param([hashtable]$VmStates, [string]$LateOffVm = '', [string]$BrokenVm = '', [string]$QueryBrokenVm = '', [switch]$RebootPending)
+param([hashtable]$VmStates, [string]$LateOffVm = '', [string]$BrokenVm = '', [string]$QueryBrokenVm = '', [string]$StartWithoutRunningVm = '', [switch]$RebootPending)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $script:VmStates = $VmStates
@@ -44,6 +44,7 @@ function Start-VM {
     param([string]$Name, [string]$ErrorAction)
     if ($Name -eq $BrokenVm) { throw 'Mock start failure' }
     $script:CallLog.Add("Start=$Name@$($script:Slept)")
+    if ($Name -eq $StartWithoutRunningVm) { return }
     $script:VmStates[$Name] = 'Running'
 }
 function Write-Log {
@@ -76,6 +77,48 @@ return [pscustomobject]@{
             $definitions['Invoke-VmShutdownFailure'].Extent.Text
             $suffix
         ) -join [Environment]::NewLine))
+
+        $restoreSuffix = @'
+$succeeded = Invoke-VmRestore -VmNames @('DC01', 'SQL01', 'WEB01')
+return [pscustomobject]@{
+    Succeeded = [bool]$succeeded
+    Calls = @($script:CallLog)
+    States = $script:VmStates
+}
+'@
+        $script:RestoreInvoker = [scriptblock]::Create((@(
+            $prefix
+            $definitions['Invoke-VmRestore'].Extent.Text
+            $restoreSuffix
+        ) -join [Environment]::NewLine))
+    }
+
+    It 'accepts running VMs and verifies VMs started from Off' {
+        $result = & $script:RestoreInvoker -VmStates @{ DC01 = 'Running'; SQL01 = 'Off'; WEB01 = 'Running' }
+        $result.Succeeded | Should -BeTrue
+        $result.Calls | Should -Contain 'Start=SQL01@0'
+        $result.Calls | Should -Not -Contain 'Start=DC01@0'
+        $result.Calls | Should -Not -Contain 'Start=WEB01@0'
+    }
+
+    It 'fails restore when a saved VM cannot be found or queried' {
+        $result = & $script:RestoreInvoker -VmStates @{ DC01 = 'Off'; WEB01 = 'Running' }
+        $result.Succeeded | Should -BeFalse
+        $result.States['DC01'] | Should -Be 'Running'
+        $result.Calls | Should -Contain 'Start=DC01@0'
+    }
+
+    It 'fails restore when Get-VM throws a query error' {
+        $result = & $script:RestoreInvoker -VmStates @{ DC01 = 'Running'; SQL01 = 'Off'; WEB01 = 'Running' } -QueryBrokenVm 'SQL01'
+        $result.Succeeded | Should -BeFalse
+        $result.Calls | Should -Not -Contain 'Start=SQL01@0'
+    }
+
+    It 'fails restore when a VM does not reach Running after Start-VM' {
+        $result = & $script:RestoreInvoker -VmStates @{ DC01 = 'Off'; SQL01 = 'Off'; WEB01 = 'Running' } -StartWithoutRunningVm 'SQL01'
+        $result.Succeeded | Should -BeFalse
+        $result.States['SQL01'] | Should -Be 'Off'
+        $result.States['DC01'] | Should -Be 'Running'
     }
 
     It 'restarts stopped VMs at once while another VM hangs' {

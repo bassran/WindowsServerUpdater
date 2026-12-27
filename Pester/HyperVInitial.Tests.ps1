@@ -19,6 +19,7 @@ Describe 'Hyper-V initial flow' {
         $prefix = @'
 param(
     [object[]]$UpdateResults,
+    [bool]$CleanupSucceeds = $true,
     [string[]]$RunningVms = @('VM1'),
     [switch]$FailTask,
     [switch]$FailShutdown,
@@ -106,6 +107,7 @@ function Invoke-HyperVCleanup {
     else {
         $script:CallLog.Add('Cleanup')
     }
+    return $CleanupSucceeds
 }
 function Invoke-HyperVUpdateFailure {
     param($UpdateResult, [string[]]$VmNames, $State, [hashtable]$EmailConfig, [string]$TaskName, [int]$Round = 0, [switch]$DownloadOnly)
@@ -230,6 +232,16 @@ return [pscustomobject]@{
         $result.Calls | Should -Contain 'State=Install'
         $result.Calls.IndexOf('AddTask') | Should -BeLessThan $result.Calls.IndexOf('VmShutdown')
         $result.Calls.IndexOf('VmShutdown') | Should -BeLessThan $result.Calls.IndexOf("Install=$updateId")
+        $result.Calls | Should -Contain 'CleanupRestore=VM1'
+    }
+
+    It 'returns failure when final VM restore cleanup fails' {
+        $updateId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
+        $result = & $script:InitialInvoker -UpdateResults @(
+            (New-InitialUpdateResult -SelectedUpdateIds @($updateId)),
+            (New-InitialUpdateResult -SelectedUpdateIds @($updateId))
+        ) -CleanupSucceeds $false
+        $result.ExitCode | Should -Be 1
         $result.Calls | Should -Contain 'CleanupRestore=VM1'
     }
 

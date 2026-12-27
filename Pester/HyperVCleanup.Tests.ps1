@@ -17,12 +17,13 @@ Describe 'Hyper-V cleanup' {
         }
 
         $prefix = @'
-param([switch]$FailTaskRemoval)
+param([switch]$FailTaskRemoval, [bool]$RestoreSucceeds = $true)
 $script:CallLog = [System.Collections.Generic.List[string]]::new()
 $script:LogFile = 'C:\Scripts\Logs\test.log'
 function Invoke-VmRestore {
     param([string[]]$VmNames)
     $script:CallLog.Add("Restore=$($VmNames -join ';')")
+    return $RestoreSucceeds
 }
 function Remove-ResumeTask {
     param([string]$TaskName)
@@ -42,8 +43,11 @@ function Send-LogByMail {
 '@
         $suffix = @'
 
-Invoke-HyperVCleanup -VmNames @('VM1') -RestoreVms -TaskName 'Task' -EmailConfig @{ SendEmail = $false } -Subject 'Test'
-return @($script:CallLog)
+$succeeded = Invoke-HyperVCleanup -VmNames @('VM1') -RestoreVms -TaskName 'Task' -EmailConfig @{ SendEmail = $false } -Subject 'Test'
+return [pscustomobject]@{
+    Succeeded = [bool]$succeeded
+    Calls = @($script:CallLog)
+}
 '@
         $script:CleanupInvoker = [scriptblock]::Create(
             $prefix + [Environment]::NewLine +
@@ -52,17 +56,27 @@ return @($script:CallLog)
         )
     }
 
-    It 'removes task and state after successful task removal' {
-        $calls = & $script:CleanupInvoker
-        $calls | Should -Contain 'Restore=VM1'
-        $calls | Should -Contain 'RemoveTask'
-        $calls | Should -Contain 'RemoveState'
+    It 'removes task and state after successful restore and task removal' {
+        $result = & $script:CleanupInvoker
+        $result.Succeeded | Should -BeTrue
+        $result.Calls | Should -Contain 'Restore=VM1'
+        $result.Calls | Should -Contain 'RemoveTask'
+        $result.Calls | Should -Contain 'RemoveState'
     }
 
     It 'preserves state when task removal fails' {
-        $calls = & $script:CleanupInvoker -FailTaskRemoval
-        $calls | Should -Contain 'Restore=VM1'
-        $calls | Should -Contain 'RemoveTask'
-        $calls | Should -Not -Contain 'RemoveState'
+        $result = & $script:CleanupInvoker -FailTaskRemoval
+        $result.Succeeded | Should -BeFalse
+        $result.Calls | Should -Contain 'Restore=VM1'
+        $result.Calls | Should -Contain 'RemoveTask'
+        $result.Calls | Should -Not -Contain 'RemoveState'
+    }
+
+    It 'preserves task and state when VM restore fails' {
+        $result = & $script:CleanupInvoker -RestoreSucceeds $false
+        $result.Succeeded | Should -BeFalse
+        $result.Calls | Should -Contain 'Restore=VM1'
+        $result.Calls | Should -Not -Contain 'RemoveTask'
+        $result.Calls | Should -Not -Contain 'RemoveState'
     }
 }
