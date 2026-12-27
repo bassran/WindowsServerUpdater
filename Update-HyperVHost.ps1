@@ -10,7 +10,9 @@
       3. Shuts down all running VMs gracefully and in parallel (forced shutdown only with -AllowForceVmShutdown).
       4. Installs only the previously downloaded update IDs (Windows Update API, as a job with a timeout).
       5. After each reboot, checks whether additional reboots are pending (e.g., due to CBS/kernel).
-         Only when no reboot is pending anymore are previously running VMs restarted and the task removed.
+         Only when no reboot is pending anymore are previously running VMs restarted. For VMs stopped
+         by the script, connected virtual NICs are then disconnected and reconnected to their saved
+         switches before the task and state are removed.
 
     Logging:
       All actions (Info/Verbose/Warning/Error) are written to
@@ -831,6 +833,318 @@ function Get-SavedVmNames {
     return $names
 }
 
+function Get-HyperVObjectProperty {
+    param(
+        [object]$InputObject,
+        [string]$Name,
+        [object]$Default = $null
+    )
+    if ($null -eq $InputObject) {
+        return $Default
+    }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        if ($InputObject.Contains($Name)) {
+            return $InputObject[$Name]
+        }
+        return $Default
+    }
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        return $Default
+    }
+    return $property.Value
+}
+
+function Set-HyperVObjectProperty {
+    param(
+        [object]$InputObject,
+        [string]$Name,
+        [object]$Value
+    )
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        $InputObject[$Name] = $Value
+        return
+    }
+    if ($null -eq $InputObject.PSObject.Properties[$Name]) {
+        $InputObject | Add-Member -NotePropertyName $Name -NotePropertyValue $Value
+    }
+    else {
+        $InputObject.$Name = $Value
+    }
+}
+
+function Get-NetworkResetPendingVmNames {
+    param($State)
+    $names = @()
+    $pending = Get-HyperVObjectProperty -InputObject $State -Name 'NetworkResetPending' -Default @()
+    foreach ($vm in @($pending)) {
+        $name = [string]$vm
+        if (-not [string]::IsNullOrWhiteSpace($name) -and $names -notcontains $name) {
+            $names += $name
+        }
+    }
+    return $names
+}
+
+function Merge-NetworkResetPendingVmNames {
+    param(
+        $State,
+        [string[]]$VmNames,
+        [string[]]$SavedVmNames
+    )
+    $pending = @(Get-NetworkResetPendingVmNames $State)
+    foreach ($vm in @($VmNames)) {
+        $name = [string]$vm
+        if ([string]::IsNullOrWhiteSpace($name) -or $SavedVmNames -notcontains $name -or $pending -contains $name) {
+            continue
+        }
+        $pending += $name
+    }
+    Set-HyperVObjectProperty -InputObject $State -Name 'NetworkResetPending' -Value @($pending)
+}
+
+function Get-NetworkAdapterBackupItems {
+    param($State)
+    $items = @()
+    $savedItems = Get-HyperVObjectProperty -InputObject $State -Name 'NetworkAdapterBackups' -Default @()
+    foreach ($item in @($savedItems)) {
+        if ($null -eq $item) {
+            continue
+        }
+        $items += [pscustomobject]@{
+            VMName = [string](Get-HyperVObjectProperty -InputObject $item -Name 'VMName' -Default '')
+            Key = [string](Get-HyperVObjectProperty -InputObject $item -Name 'Key' -Default '')
+            Name = [string](Get-HyperVObjectProperty -InputObject $item -Name 'Name' -Default '')
+            MacAddress = [string](Get-HyperVObjectProperty -InputObject $item -Name 'MacAddress' -Default '')
+            DynamicMacAddressEnabled = [bool](Get-HyperVObjectProperty -InputObject $item -Name 'DynamicMacAddressEnabled' -Default $false)
+            SwitchName = [string](Get-HyperVObjectProperty -InputObject $item -Name 'SwitchName' -Default '')
+        }
+    }
+    return $items
+}
+
+function Get-VmNetworkAdapterKey {
+    param($Adapter)
+    $adapterId = [string](Get-HyperVObjectProperty -InputObject $Adapter -Name 'AdapterId' -Default '')
+    if (-not [string]::IsNullOrWhiteSpace($adapterId)) {
+        return "AdapterId=$adapterId"
+    }
+    $name = [string](Get-HyperVObjectProperty -InputObject $Adapter -Name 'Name' -Default '')
+    $macAddress = [string](Get-HyperVObjectProperty -InputObject $Adapter -Name 'MacAddress' -Default '')
+    if (-not [string]::IsNullOrWhiteSpace($name) -or -not [string]::IsNullOrWhiteSpace($macAddress)) {
+        return "Name=$name;MacAddress=$macAddress"
+    }
+    $id = [string](Get-HyperVObjectProperty -InputObject $Adapter -Name 'Id' -Default '')
+    if (-not [string]::IsNullOrWhiteSpace($id)) {
+        return "Id=$id"
+    }
+    return "Name=$name;MacAddress=$macAddress"
+}
+
+function Get-VmNetworkAdapterSnapshot {
+    param([string]$VmName)
+    $snapshots = @()
+    $adapters = @(Get-VMNetworkAdapter -VMName $VmName -ErrorAction Stop)
+    foreach ($adapter in $adapters) {
+        if ($null -eq $adapter -or [bool](Get-HyperVObjectProperty -InputObject $adapter -Name 'IsManagementOs' -Default $false)) {
+            continue
+        }
+        $snapshots += [pscustomobject]@{
+            Key = Get-VmNetworkAdapterKey -Adapter $adapter
+            Name = [string](Get-HyperVObjectProperty -InputObject $adapter -Name 'Name' -Default '')
+            MacAddress = [string](Get-HyperVObjectProperty -InputObject $adapter -Name 'MacAddress' -Default '')
+            DynamicMacAddressEnabled = [bool](Get-HyperVObjectProperty -InputObject $adapter -Name 'DynamicMacAddressEnabled' -Default $false)
+            SwitchName = [string](Get-HyperVObjectProperty -InputObject $adapter -Name 'SwitchName' -Default '')
+            Adapter = $adapter
+        }
+    }
+    return $snapshots
+}
+
+function Test-VmNetworkAdapterConfiguration {
+    param(
+        [object[]]$Expected,
+        [object[]]$Actual,
+        [switch]$IncludeSwitch
+    )
+    if (@($Expected).Count -ne @($Actual).Count) {
+        return $false
+    }
+    foreach ($expectedItem in @($Expected)) {
+        $matches = @($Actual | Where-Object { $_.Key -eq $expectedItem.Key })
+        if ($matches.Count -ne 1) {
+            return $false
+        }
+        $actualItem = $matches[0]
+        if ([string]$actualItem.Name -ne [string]$expectedItem.Name -or
+            [string]$actualItem.MacAddress -ne [string]$expectedItem.MacAddress -or
+            [bool]$actualItem.DynamicMacAddressEnabled -ne [bool]$expectedItem.DynamicMacAddressEnabled) {
+            return $false
+        }
+        if ($IncludeSwitch -and [string]$actualItem.SwitchName -ne [string]$expectedItem.SwitchName) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Invoke-VmNetworkAdapterReconnect {
+    param(
+        $State,
+        [string[]]$VmNames
+    )
+
+    $requested = @(Get-NetworkResetPendingVmNames $State)
+    $pending = @($requested | Where-Object { $VmNames -contains $_ })
+    if ($pending.Count -eq 0) {
+        return $true
+    }
+
+    $backups = @(Get-NetworkAdapterBackupItems $State)
+    $initialized = [bool](Get-HyperVObjectProperty -InputObject $State -Name 'NetworkAdapterBackupInitialized' -Default $false)
+    if (-not $initialized -and $backups.Count -gt 0) {
+        Write-Log -Level Error 'Netzwerkadapter-Backup ist inkonsistent; es werden keine Adapter veraendert.'
+        return $false
+    }
+
+    $expectedByVm = @{}
+    try {
+        foreach ($vmName in $pending) {
+            $vm = @(Get-VM -Name $vmName -ErrorAction Stop)
+            if ($vm.Count -ne 1 -or $null -eq $vm[0] -or $vm[0].State -ne 'Running') {
+                throw "VM $vmName laeuft nicht nachweislich; Netzwerkadapter bleiben unveraendert."
+            }
+            $current = @(Get-VmNetworkAdapterSnapshot -VmName $vmName)
+            $expected = @($backups | Where-Object { $_.VMName -eq $vmName })
+            if (-not $initialized) {
+                $expected = @($current | ForEach-Object {
+                    [pscustomobject]@{
+                        VMName = $vmName
+                        Key = $_.Key
+                        Name = $_.Name
+                        MacAddress = $_.MacAddress
+                        DynamicMacAddressEnabled = $_.DynamicMacAddressEnabled
+                        SwitchName = $_.SwitchName
+                    }
+                })
+                $backups += $expected
+            }
+            elseif (-not (Test-VmNetworkAdapterConfiguration -Expected $expected -Actual $current)) {
+                throw "Netzwerkadapter von VM $vmName entsprechen nicht dem gespeicherten Backup; es werden keine Adapter veraendert."
+            }
+            $expectedByVm[$vmName] = $expected
+        }
+
+        if (-not $initialized) {
+            Set-HyperVObjectProperty -InputObject $State -Name 'NetworkAdapterBackups' -Value @($backups)
+            Set-HyperVObjectProperty -InputObject $State -Name 'NetworkAdapterBackupInitialized' -Value $true
+            Write-UpdateState $State
+        }
+    }
+    catch {
+        Write-Log -Level Error "Netzwerkadapter-Vorpruefung fehlgeschlagen: $_"
+        return $false
+    }
+
+    foreach ($vmName in $pending) {
+        $expected = @($expectedByVm[$vmName])
+        try {
+            foreach ($item in @($expected | Where-Object { -not [string]::IsNullOrWhiteSpace($_.SwitchName) })) {
+                $current = @(Get-VmNetworkAdapterSnapshot -VmName $vmName)
+                $matches = @($current | Where-Object { $_.Key -eq $item.Key })
+                if ($matches.Count -ne 1) {
+                    throw "Netzwerkadapter '$($item.Name)' von VM $vmName ist nicht eindeutig abfragbar."
+                }
+                $currentSwitch = [string]$matches[0].SwitchName
+                if ($currentSwitch -eq $item.SwitchName) {
+                    Disconnect-VMNetworkAdapter -VMNetworkAdapter $matches[0].Adapter -Confirm:$false -ErrorAction Stop
+                }
+                elseif (-not [string]::IsNullOrWhiteSpace($currentSwitch)) {
+                    throw "Netzwerkadapter '$($item.Name)' von VM $vmName ist unerwartet mit '$currentSwitch' statt '$($item.SwitchName)' verbunden."
+                }
+            }
+
+            foreach ($item in @($expected | Where-Object { -not [string]::IsNullOrWhiteSpace($_.SwitchName) })) {
+                $current = @(Get-VmNetworkAdapterSnapshot -VmName $vmName)
+                $matches = @($current | Where-Object { $_.Key -eq $item.Key })
+                if ($matches.Count -ne 1) {
+                    throw "Netzwerkadapter '$($item.Name)' von VM $vmName ist nach dem Trennen nicht eindeutig abfragbar."
+                }
+                $currentSwitch = [string]$matches[0].SwitchName
+                if ($currentSwitch -ne $item.SwitchName) {
+                    if (-not [string]::IsNullOrWhiteSpace($currentSwitch)) {
+                        throw "Netzwerkadapter '$($item.Name)' von VM $vmName ist unerwartet mit '$currentSwitch' verbunden."
+                    }
+                    Connect-VMNetworkAdapter -VMNetworkAdapter $matches[0].Adapter -SwitchName $item.SwitchName -Confirm:$false -ErrorAction Stop
+                }
+            }
+
+            $actual = @(Get-VmNetworkAdapterSnapshot -VmName $vmName)
+            if (-not (Test-VmNetworkAdapterConfiguration -Expected $expected -Actual $actual -IncludeSwitch)) {
+                throw "Netzwerkadapter von VM $vmName entsprechen nach dem Wiederverbinden nicht der Sicherung."
+            }
+        }
+        catch {
+            Write-Log -Level Error "Netzwerkadapter von VM $vmName konnten nicht neu verbunden werden: $_"
+            $rollbackSucceeded = $true
+            foreach ($item in @($expected | Where-Object { -not [string]::IsNullOrWhiteSpace($_.SwitchName) })) {
+                try {
+                    $current = @(Get-VmNetworkAdapterSnapshot -VmName $vmName)
+                    $matches = @($current | Where-Object { $_.Key -eq $item.Key })
+                    if ($matches.Count -ne 1) {
+                        throw "Adapter ist nicht eindeutig abfragbar."
+                    }
+                    $currentSwitch = [string]$matches[0].SwitchName
+                    if ([string]::IsNullOrWhiteSpace($currentSwitch)) {
+                        Connect-VMNetworkAdapter -VMNetworkAdapter $matches[0].Adapter -SwitchName $item.SwitchName -Confirm:$false -ErrorAction Stop
+                    }
+                    elseif ($currentSwitch -ne $item.SwitchName) {
+                        throw "Adapter ist mit '$currentSwitch' statt '$($item.SwitchName)' verbunden."
+                    }
+                }
+                catch {
+                    $rollbackSucceeded = $false
+                    Write-Log -Level Error "Rollback fuer Netzwerkadapter '$($item.Name)' von VM $vmName fehlgeschlagen: $_"
+                }
+            }
+            try {
+                $rollbackActual = @(Get-VmNetworkAdapterSnapshot -VmName $vmName)
+                if (-not (Test-VmNetworkAdapterConfiguration -Expected $expected -Actual $rollbackActual -IncludeSwitch)) {
+                    $rollbackSucceeded = $false
+                }
+            }
+            catch {
+                $rollbackSucceeded = $false
+                Write-Log -Level Error "Rollback-Pruefung fuer VM $vmName fehlgeschlagen: $_"
+            }
+            if ($rollbackSucceeded) {
+                Write-Log -Level Warning "Ausgangskonfiguration der Netzwerkadapter von VM $vmName wurde wiederhergestellt. Task und Zustand bleiben erhalten."
+            }
+            else {
+                Write-Log -Level Error "Netzwerkadapter von VM $vmName konnten nicht vollstaendig zurueckgesetzt werden. Konfiguration und Zustand manuell pruefen; Task und Zustand bleiben erhalten."
+            }
+            return $false
+        }
+
+        $remainingPending = @(Get-NetworkResetPendingVmNames $State | Where-Object { $_ -ne $vmName })
+        $backups = @($backups | Where-Object { $_.VMName -ne $vmName })
+        Set-HyperVObjectProperty -InputObject $State -Name 'NetworkResetPending' -Value $remainingPending
+        Set-HyperVObjectProperty -InputObject $State -Name 'NetworkAdapterBackups' -Value @($backups)
+        if ($remainingPending.Count -eq 0) {
+            Set-HyperVObjectProperty -InputObject $State -Name 'NetworkAdapterBackupInitialized' -Value $false
+        }
+        try {
+            Write-UpdateState $State
+        }
+        catch {
+            Write-Log -Level Error "Netzwerkadapter von VM $vmName wurden neu verbunden, aber der Zustand konnte nicht geschrieben werden: $_"
+            return $false
+        }
+        Write-Log "Virtuelle Netzwerkadapter von VM $vmName wurden mit der gesicherten Konfiguration neu verbunden."
+    }
+    return $true
+}
+
 function Invoke-VmShutdown {
     [CmdletBinding(SupportsShouldProcess)]
     param(
@@ -907,7 +1221,7 @@ function Invoke-VmShutdown {
 
     $failures = @($operations | Where-Object { -not $_.Succeeded })
     if ($failures.Count -eq 0) {
-        return
+        return @($operations | Where-Object { $_.Succeeded } | Select-Object -ExpandProperty Name)
     }
 
     if ($AllowForceVmShutdown) {
@@ -922,10 +1236,15 @@ function Invoke-VmShutdown {
                     -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
                     -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
             }
-            Stop-VM -Name $operation.Name -TurnOff -Force -ErrorAction Stop -Confirm:$false
+            $null = Stop-VM -Name $operation.Name -TurnOff -Force -ErrorAction Stop -Confirm:$false
+            $stoppedVm = Get-VM -Name $operation.Name -ErrorAction Stop
+            if ($null -eq $stoppedVm -or $stoppedVm.State -ne 'Off') {
+                throw "VM $($operation.Name) ist nach dem erzwungenen Stoppen nicht nachweislich Off."
+            }
+            $operation.Succeeded = $true
             Write-Log "VM $($operation.Name) wurde hart gestoppt."
         }
-        return
+        return @($operations | Where-Object { $_.Succeeded } | Select-Object -ExpandProperty Name)
     }
 
     Write-Log -Level Error "$($failures[0].Reason) - Update-Prozess wird abgebrochen."
@@ -1106,7 +1425,9 @@ function Invoke-HyperVCleanup {
         [string]$TaskName,
         [hashtable]$EmailConfig,
         [string]$Subject,
-        [switch]$RestoreVms
+        [switch]$RestoreVms,
+        [switch]$ResetNetworkAdapters,
+        [object]$NetworkResetState
     )
 
     $restoreSucceeded = $true
@@ -1128,6 +1449,49 @@ function Invoke-HyperVCleanup {
                 -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
         }
         return $false
+    }
+
+    $networkResetPending = @()
+    $unknownNetworkResetPending = @()
+    if ($ResetNetworkAdapters) {
+        $allNetworkResetPending = @(Get-NetworkResetPendingVmNames $NetworkResetState)
+        $networkResetPending = @($allNetworkResetPending | Where-Object { $VmNames -contains $_ })
+        $unknownNetworkResetPending = @($allNetworkResetPending | Where-Object { $VmNames -notcontains $_ })
+    }
+    if ($unknownNetworkResetPending.Count -gt 0) {
+        Write-Log -Level Error ("Netzwerkadapter-Pending enthaelt nicht gespeicherte VMs: {0}. Task und Zustand bleiben erhalten." -f ($unknownNetworkResetPending -join ', '))
+        if ($EmailConfig.SendEmail) {
+            Send-LogByMail -LogFilePath $script:LogFile `
+                -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Ungueltige Netzwerkadapter-Pending-Liste)" `
+                -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
+                -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
+        }
+        return $false
+    }
+    if ($networkResetPending.Count -gt 0) {
+        $networkResetSucceeded = $false
+        try {
+            $NetworkResetState.Phase = 'NetworkAdapterReset'
+            if ($null -ne $NetworkResetState.PSObject.Properties['UpdateIds']) {
+                $NetworkResetState.UpdateIds = @()
+            }
+            $NetworkResetState.LastNote = 'VMs laufen; virtuelle Netzwerkadapter werden neu verbunden'
+            Write-UpdateState $NetworkResetState
+            $networkResetSucceeded = [bool](Invoke-VmNetworkAdapterReconnect -State $NetworkResetState -VmNames $networkResetPending)
+        }
+        catch {
+            Write-Log -Level Error "Netzwerkadapter-Aktion fehlgeschlagen: $_"
+        }
+        if (-not $networkResetSucceeded) {
+            Write-Log -Level Error 'Netzwerkadapter nicht erfolgreich neu verbunden. Resume-Task und Zustand bleiben erhalten.'
+            if ($EmailConfig.SendEmail) {
+                Send-LogByMail -LogFilePath $script:LogFile `
+                    -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Netzwerkadapter-Wiederherstellung unvollständig)" `
+                    -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
+                    -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
+            }
+            return $false
+        }
     }
 
     $taskRemoved = $false
@@ -1913,6 +2277,9 @@ function Invoke-Initial {
         AllowForceVmShutdown = [bool]$AllowForceVmShutdown
         VMs        = @($allVms)
         UpdateIds  = @()
+        NetworkResetPending = @()
+        NetworkAdapterBackups = @()
+        NetworkAdapterBackupInitialized = $false
         ScriptPath = $scriptFilePath
         StartTime  = (Get-Date).ToUniversalTime().ToString('o')
         LogFile    = $script:LogFile
@@ -1981,7 +2348,8 @@ function Invoke-Initial {
     $state.LastNote = 'Resume-Task aktiv, VMs werden gestoppt'
     Write-UpdateState $state
     try {
-        Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds -AllowForceVmShutdown:$AllowForceVmShutdown -EmailConfig $emailConfig
+        $stoppedVms = @(Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds -AllowForceVmShutdown:$AllowForceVmShutdown -EmailConfig $emailConfig)
+        Merge-NetworkResetPendingVmNames -State $state -VmNames $stoppedVms -SavedVmNames $allVms
     }
     catch {
         Write-Log -Level Error "VM-Shutdown nicht abgeschlossen: $_"
@@ -2025,7 +2393,7 @@ function Invoke-Initial {
     }
 
     Write-Log 'Installation abgeschlossen, kein Neustart erforderlich - VMs werden wieder gestartet.'
-    $cleanupSucceeded = Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen"
+    $cleanupSucceeded = Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -ResetNetworkAdapters -NetworkResetState $state -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen"
     if (-not $cleanupSucceeded) { return 1 }
     return 0
 }
@@ -2103,7 +2471,7 @@ function Invoke-Resume {
         return 0
     }
 
-    if ($round -gt [int]$state.MaxRounds) {
+    if ($statePhase -ne 'NetworkAdapterReset' -and $round -gt [int]$state.MaxRounds) {
         Write-Log -Level Error ("Maximale Anzahl Neustarts ({0}) ueberschritten - Abbruch." -f $state.MaxRounds)
         Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (MaxRestartRounds ueberschritten)" | Out-Null
         return 1
@@ -2123,6 +2491,13 @@ function Invoke-Resume {
                 -SmtpFrom $emailCfg.SmtpFrom -SmtpTo $emailCfg.SmtpTo -SmtpUser $emailCfg.SmtpUser
         }
         return 1
+    }
+
+    if ($statePhase -eq 'NetworkAdapterReset') {
+        Write-Log 'Updates sind abgeschlossen; die ausstehende Netzwerkadapter-Aktion wird ohne erneute Installation fortgesetzt.'
+        $cleanupSucceeded = Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -ResetNetworkAdapters -NetworkResetState $state -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen"
+        if (-not $cleanupSucceeded) { return 1 }
+        return 0
     }
 
     $state.Round = $round
@@ -2174,7 +2549,9 @@ function Invoke-Resume {
         $state.LastNote = 'Neustart ausstehend'
         Write-UpdateState $state
         try {
-            Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds -AllowForceVmShutdown:$allowForceVmShutdown -EmailConfig $emailCfg
+            $stoppedVms = @(Invoke-VmShutdown -TimeoutSeconds $VmShutdownTimeoutSeconds -AllowForceVmShutdown:$allowForceVmShutdown -EmailConfig $emailCfg)
+            Merge-NetworkResetPendingVmNames -State $state -VmNames $stoppedVms -SavedVmNames $savedVms
+            Write-UpdateState $state
         }
         catch {
             $state.Phase = 'VmShutdown'
@@ -2202,7 +2579,7 @@ function Invoke-Resume {
     }
 
     Write-Log 'Alle Updates installiert, keine Neustarts ausstehend - VMs werden wieder gestartet.'
-    $cleanupSucceeded = Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen"
+    $cleanupSucceeded = Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -ResetNetworkAdapters -NetworkResetState $state -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen"
     if (-not $cleanupSucceeded) { return 1 }
     return 0
 }
@@ -2290,7 +2667,7 @@ if ($script:State -and ("$($script:State.Phase)" -eq 'UpdateTimeout')) {
     Write-Log -Level Error 'UpdateTimeout: automatischer Lauf blockiert. WUA-Zustand, VMs und Zustandsdatei manuell pruefen.'
     exit 4
 }
-elseif ($script:State -and @('RebootPending', 'Install') -contains "$($script:State.Phase)") {
+elseif ($script:State -and @('RebootPending', 'Install', 'NetworkAdapterReset') -contains "$($script:State.Phase)") {
     Write-Log ("Wiederaufnahme nach Neustart in Phase {0} (dokumentierte Runde: {1})." -f $script:State.Phase, $script:State.Round)
     $exitCode = Invoke-Resume
     exit $exitCode

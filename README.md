@@ -33,8 +33,9 @@ Dieses Repository enthält zwei unabhängige Update-Skripte und unterstützende 
 - **Multi-Reboot-Unterstützung**: Wenn Updates mehrere Neustarts erfordern (z. B. CBS/Servicing-Stack-Updates), setzt das Skript nach jedem Neustart automatisch über einen Boot-Scheduled-Task fort. Konfigurierbare maximale Runden (`-MaxRestartRounds`, Standard 3).
 - **Hyper-V-Bereitschaft nach Neustart**: Nach `-StartupDelaySeconds` prüft der Resume-Lauf bis zu `-HyperVReadyTimeoutSeconds` (Standard 300s) im 10-Sekunden-Rhythmus, ob `vmms` läuft und alle gespeicherten VMs abfragbar sind. Es wird kein Dienst automatisch gestartet. Bei Timeout erfolgen keine VM- oder Update-Aktionen; Resume-Task und State bleiben erhalten.
 - **Umfassende Neustart-Erkennung**: Prüft CBS (`RebootPending`, `PackagesPending`), Windows Update (`RebootRequired`) und ausstehende Computernamen-Änderungen. `PendingFileRenameOperations` wird nur als Warnung protokolliert und löst allein keinen Neustart aus.
-- **Zustandspersistenz**: Eine JSON-Zustandsdatei (`%ProgramData%\HyperVHostUpdate\state.json`) verfolgt die Phasen `Init`, `ReadyToInstall`, `VmShutdown`, `Install` und `RebootPending`. Der Resume-Task wird vor dem ersten VM-Shutdown angelegt. Abbrüche vor der Installation führen zur VM-Wiederherstellung; ein Abbruch während `Install` wird konservativ über den Resume-Pfad fortgesetzt.
+- **Zustandspersistenz**: Eine JSON-Zustandsdatei (`%ProgramData%\HyperVHostUpdate\state.json`) verfolgt die Phasen `Init`, `ReadyToInstall`, `VmShutdown`, `Install`, `RebootPending` und `NetworkAdapterReset`. Der Resume-Task wird vor dem ersten VM-Shutdown angelegt. Abbrüche vor der Installation führen zur VM-Wiederherstellung; ein Abbruch während `Install` wird konservativ über den Resume-Pfad fortgesetzt.
 - **VM-Wiederherstellung**: Nach der Installation aller freigegebenen Updates werden die zuvor laufenden VMs neu gestartet. Bereits laufende VMs gelten als wiederhergestellt; nach `Start-VM` wird der Status `Running` geprüft. Einzelne Fehler brechen die übrigen Starts nicht ab. Ist für eine VM nicht nachweislich der Status `Running` erreicht, bleiben Resume-Task und State erhalten und der Lauf endet mit einem Fehler.
+- **Virtuelle NICs nach dem letzten Boot**: Ausschließlich gespeicherte VMs, die im Skriptverlauf tatsächlich gestoppt wurden, werden nach nachweislich erfolgreichem `Running`-Restore behandelt. Wie in der Hyper-V-GUI („Nicht verbunden“ → Übernehmen → vorherigen Switch auswählen) trennt `Disconnect-VMNetworkAdapter` jeden bisher verbundenen virtuellen NIC und `Connect-VMNetworkAdapter` stellt genau den gespeicherten Switch wieder her. Die Adapter werden nicht entfernt; dadurch bleiben MAC-Adresse, dynamischer/statischer MAC-Typ, VLAN und übrige Adapterkonfiguration erhalten. Bereits getrennte Adapter bleiben getrennt. Host-NICs und `WindowsUpdateFull.ps1` sind nicht betroffen. Die Aktion läuft nur im erfolgreichen FinalCleanup, nicht in Update-Fehler- oder Recovery-Pfaden. Adapteridentität und Switch-Zuordnung werden vor der ersten Änderung im State gesichert, nach jedem Verbinden geprüft und bei Fehler nach Möglichkeit zurückgerollt. Task/State bleiben bei einem Fehler erhalten; die Phase `NetworkAdapterReset` setzt ohne erneute Update-Installation fort.
 - **E-Mail-Benachrichtigung** (optional): Status-E-Mail mit Log-Datei als Anhang bei Abschluss oder Fehler.
 - **Log-Rotation**: Log-Dateien, die älter als `-LogRetentionDays` (Standard 14) Tage sind, werden automatisch aufgeräumt.
 - **Einzelinstanz-Sicherstellung**: Ein globaler Mutex verhindert parallele Ausführungen.
@@ -99,6 +100,8 @@ Wenn du den Update-Prozess manuell abbrechen musst:
 3. Lösche die Zustandsdatei: `Remove-Item "$env:ProgramData\HyperVHostUpdate\state.json" -Force`
 
 Bei einem `UpdateTimeout` während der Installation ist dieser manuelle Eingriff erforderlich. Ein Timeout bereits beim Download vor der Installation entfernt Task und State automatisch; die VMs bleiben laufen und ein erneuter Start ist möglich.
+
+Bei einem Fehler in `NetworkAdapterReset` bleiben Task und State absichtlich erhalten. Prüfe vor einem manuellen Cleanup in den VM-Einstellungen, ob jeder virtuelle NIC wieder mit dem gespeicherten Switch verbunden ist. Die Datei `state.json` enthält dafür die Einträge `NetworkAdapterBackups`; ein erneuter Skriptstart setzt die ausstehenden Verbindungen ohne weitere Update-Installation fort.
 
 ---
 
@@ -205,7 +208,7 @@ Die Tests unter `Pester/` verwenden gemockte WUA- und Hyper-V-Objekte und instal
 Invoke-Pester -Path .\Pester -Output Detailed
 ```
 
-Sie decken die Ergebnisbewertung, Search-/Download-/Install-Gates, Teilerfolge, fehlende Einzelergebnisse, Reboot-Flags, Timeout-Pfade und die Verhinderung automatischer Neustarts beziehungsweise VM-Wiederherstellungen ab. Die echte COM-Anbindung ist zusätzlich auf einem Windows-Testsystem zu prüfen.
+Sie decken die Ergebnisbewertung, Search-/Download-/Install-Gates, Teilerfolge, fehlende Einzelergebnisse, Reboot-Flags, Timeout-Pfade und die Verhinderung automatischer Neustarts beziehungsweise VM-Wiederherstellungen ab. Eigene Hyper-V-NIC-Tests prüfen Disconnect/Connect, unveränderte MAC-/Adapteridentität, Pre-Flight-Abbrüche, Rollback, persistierte Switch-Backups und die Sperre gegen Netzwerkaktionen in Fehlerpfaden. Die echte COM- und Hyper-V-Anbindung ist zusätzlich auf einem Windows-Testsystem zu prüfen.
 
 ### CI
 
@@ -285,8 +288,9 @@ This repository contains two independent update scripts and supporting tools:
 - **Multi-reboot support**: If updates require multiple reboots (e.g., CBS/servicing stack updates), the script automatically continues after each reboot via a boot scheduled task. Configurable maximum rounds (`-MaxRestartRounds`, default 3).
 - **Hyper-V readiness after reboot**: After `-StartupDelaySeconds`, the resume run checks every 10 seconds for up to `-HyperVReadyTimeoutSeconds` (default 300s) whether `vmms` is running and every saved VM can be queried. No service is started automatically. On timeout, no VM or update actions occur, and the resume task and state are preserved.
 - **Comprehensive reboot detection**: Checks CBS (`RebootPending`, `PackagesPending`), Windows Update (`RebootRequired`), and pending computer name changes. `PendingFileRenameOperations` only logs a warning and does not trigger a reboot by itself.
-- **State persistence**: A JSON state file (`%ProgramData%\HyperVHostUpdate\state.json`) tracks the phases `Init`, `ReadyToInstall`, `VmShutdown`, `Install`, and `RebootPending`. The resume task is created before the first VM shutdown. Interruptions before installation trigger VM recovery; an interruption during `Install` conservatively continues through the resume path.
+- **State persistence**: A JSON state file (`%ProgramData%\HyperVHostUpdate\state.json`) tracks the phases `Init`, `ReadyToInstall`, `VmShutdown`, `Install`, `RebootPending`, and `NetworkAdapterReset`. The resume task is created before the first VM shutdown. Interruptions before installation trigger VM recovery; an interruption during `Install` conservatively continues through the resume path.
 - **VM restore**: After all allowlisted updates are installed, previously running VMs are restarted. VMs that are already running count as restored, and `Running` is verified after `Start-VM`. Individual failures do not abort the remaining restores. If any VM is not provably running, the resume task and state are preserved and the run exits with an error.
+- **Virtual NICs after the final boot**: Only saved VMs actually stopped by the script are processed, and only after their `Running` state has been proven. Equivalent to the Hyper-V GUI (“Not connected” → Apply → reselect the previous switch), `Disconnect-VMNetworkAdapter` disconnects every previously connected virtual NIC and `Connect-VMNetworkAdapter` restores its saved switch. Adapters are not removed, so MAC address, dynamic/static MAC type, VLAN, and the remaining adapter configuration stay intact. Already disconnected adapters remain disconnected. Host NICs and `WindowsUpdateFull.ps1` are unaffected. This runs only in the successful final cleanup, never in update-error or recovery paths. Adapter identity and switch mappings are saved in state before the first change and verified after every reconnect. Failures trigger rollback where possible and preserve task/state; the `NetworkAdapterReset` phase resumes without another update installation.
 - **Email notification** (optional): Status email with log file attached on completion or failure.
 - **Log rotation**: Log files older than `-LogRetentionDays` (default 14) are automatically cleaned up.
 - **Single-instance enforcement**: A global mutex prevents concurrent executions.
@@ -351,6 +355,8 @@ If you need to abort the update process manually:
 3. Delete the state file: `Remove-Item "$env:ProgramData\HyperVHostUpdate\state.json" -Force`
 
 After an `UpdateTimeout` during installation, this manual intervention is required. A timeout during the earlier download removes the task and state automatically; the VMs keep running and a new start is possible.
+
+After a failure in `NetworkAdapterReset`, task and state are intentionally preserved. Before manual cleanup, verify in each VM's settings that every virtual NIC is connected to its saved switch. The `NetworkAdapterBackups` entries in `state.json` record those mappings; starting the script again resumes only the pending connections without another update installation.
 
 ---
 
@@ -457,7 +463,7 @@ The tests under `Pester/` use mocked WUA and Hyper-V objects and do not install 
 Invoke-Pester -Path .\Pester -Output Detailed
 ```
 
-They cover result evaluation, search/download/install gates, partial success, missing individual results, reboot flags, timeout paths, and prevention of automatic reboots or VM restores. The real COM integration must also be verified on a Windows test system.
+They cover result evaluation, search/download/install gates, partial success, missing individual results, reboot flags, timeout paths, and prevention of automatic reboots or VM restores. Dedicated Hyper-V NIC tests cover disconnect/connect, unchanged MAC and adapter identity, preflight aborts, rollback, persisted switch backups, and the block against network actions in error paths. Real COM and Hyper-V integration must also be verified on a Windows test system.
 
 ### CI
 

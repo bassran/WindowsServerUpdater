@@ -56,6 +56,15 @@ Diese Datei ist die dauerhafte Projektgrundlage für künftige Code-Sessions. Ha
 - `WindowsUpdateFull_Starter.cmd` reicht derzeit keine Parameter weiter. Für diese Option das Skript direkt in einer administrativen PowerShell aufrufen.
 - Ein NIC-Neustart kann eine Remote-Verbindung unterbrechen; ihn nicht stillschweigend standardmäßig aktivieren.
 
+## Hyper-V NIC-Reconnect nach dem letzten Boot
+
+- Die zuletzt ausdrücklich bestätigte Scope-Entscheidung betrifft nur `Update-HyperVHost.ps1`. `WindowsUpdateFull.ps1` und Host-NICs bleiben unverändert. Die frühere Idee eines standardmäßigen NIC-Neustarts in beiden Skripten wurde vom Projektinhaber wieder zurückgenommen.
+- Verarbeitet werden ausschließlich gespeicherte VMs, die im Skriptverlauf tatsächlich gestoppt wurden, und nur nach nachweislich erfolgreichem `Running`-Restore im erfolgreichen FinalCleanup. Update-Fehler-, Recovery- und Timeout-Pfade führen keine NIC-Aktion aus.
+- Der Projektinhaber hat den Ablauf in der Hyper-V-GUI beschrieben: „Nicht verbunden“ → Übernehmen → zuvor ausgewählten Switch wieder auswählen. Daher `Disconnect-VMNetworkAdapter`/`Connect-VMNetworkAdapter` verwenden, nicht `Remove-VMNetworkAdapter`/`Add-VMNetworkAdapter` und nicht nur den NIC im Gast-OS neu starten.
+- Alle zuvor verbundenen virtuellen NICs dieser VMs werden getrennt und mit ihrem gespeicherten Switch wieder verbunden. Bereits getrennte Adapter bleiben getrennt. Da dieselben Adapterobjekte erhalten bleiben, dürfen MAC-Adresse, dynamischer/statischer MAC-Typ, VLAN und übrige Konfiguration nicht durch ein Löschen/Neuanlegen verändert werden.
+- Vor der ersten Änderung VM-Status und Adapteridentitäten prüfen sowie ID, Name, MAC, MAC-Typ und Switch-Zuordnung in `NetworkAdapterBackups` persistieren. Nach jedem Verbinden Identität und Switch prüfen. Erfolgreich abgeschlossene VMs aus `NetworkResetPending` entfernen; bei Fehler Rollback auf den gespeicherten Switch versuchen und Task/State erhalten.
+- Die Phase `NetworkAdapterReset` darf nach einem Abbruch nur Restore, ausstehende NIC-Verbindungen und Cleanup fortsetzen, niemals erneut Updates installieren oder eine Neustart-Runde verbrauchen. Unbekannte oder veränderte Adapteridentitäten fail-closed behandeln und nicht mit einem anderen Switch überschreiben.
+
 ## Tests und Validierung
 
 - Pester-Tests verwenden Mocks und installieren keine realen Updates. Neues Verhalten mit fokussierten Regressionstests absichern, danach die gesamte Suite und PSScriptAnalyzer ausführen.
@@ -73,6 +82,7 @@ Diese Datei ist die dauerhafte Projektgrundlage für künftige Code-Sessions. Ha
 ### Noch offen
 
 - Reale Hyper-V-Installation, VM-Shutdown/Wiederherstellung und Multi-Reboot-Abläufe. Ein protokollierter Lauf mit vier erfolgreich installierten Updates und anschließendem VMMS-/Recovery-Fehler muss mit Fail-closed-Restore und der neuen Bereitschaftsprüfung wiederholt werden.
+- Der neue Hyper-V-NIC-Reconnect ist nur gemockt getestet. Auf einem Windows-Testhost mit Snapshot/Backup und kleiner VM-Auswahl prüfen: nur tatsächlich gestoppte VMs sind betroffen, Switch/MAC/MAC-Typ/VLAN bleiben identisch, bereits getrennte NICs bleiben getrennt, nach dem letzten Boot wird die Netzwerkkategorie wieder „Domäne“ statt „Privat“ erkannt, und ein erzwungener Connect-Fehler beweist Rollback sowie die Fortsetzung aus `NetworkAdapterReset`. Host-NICs und `WindowsUpdateFull.ps1` dürfen nicht verändert werden.
 - Reale Download-/Installations-Timeouts, automatische Reset-Pfade und konservative Wiederherstellung nach unklarem WUA-Zustand. Ein realer Hyper-V-Installationslauf dauerte laut Log 7868 Sekunden trotz `UpdateTimeoutSeconds = 7200`; mit dem neuen Job-Dauerlogging sind Start-Job- und Wait-Job-Zeiten real zu messen, bevor über eine Timeout-Erhöhung entschieden wird.
 - Der optionale einmalige NIC-Neustart mit `-RestartNetworkAdapter`.
 - `[ValidateRange(0, 43200)]` erlaubt weiterhin `0` Sekunden und damit einen sofortigen Timeout. Zudem haben beide Resume-Tasks ein Ausführungslimit von 4 Stunden, während `-UpdateTimeoutSeconds` bis zu 43200 Sekunden/12 Stunden erlaubt. Diese Punkte vor einer Änderung mit dem Projektinhaber klären.

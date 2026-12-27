@@ -25,6 +25,8 @@ param(
     [int]$Round = 0,
     [bool]$CleanupSucceeds = $true,
     [bool]$HyperVReady = $true,
+    [string[]]$StoppedVms = $null,
+    [string[]]$InitialPendingVms = @(),
     [switch]$FailShutdown
 )
 $script:CallLog = [System.Collections.Generic.List[string]]::new()
@@ -35,6 +37,9 @@ $script:State = [pscustomobject]@{
     AllowForceVmShutdown = $false
     VMs = @('VM1', 'VM2')
     UpdateIds = $UpdateIds
+    NetworkResetPending = $InitialPendingVms
+    NetworkAdapterBackups = @()
+    NetworkAdapterBackupInitialized = $false
     LastNote = ''
     SendEmail = $false
 }
@@ -94,6 +99,8 @@ function Invoke-VmShutdown {
     param([int]$TimeoutSeconds, [switch]$AllowForceVmShutdown, [hashtable]$EmailConfig)
     $script:CallLog.Add('VmShutdown')
     if ($FailShutdown) { throw 'Mock shutdown failure' }
+    if ($null -ne $StoppedVms) { return $StoppedVms }
+    return @($script:State.VMs)
 }
 function Invoke-VmShutdownFailure {
     param([string[]]$VmNames, [string]$TaskName, [hashtable]$EmailConfig, [string]$Context = '', [switch]$RebootPending)
@@ -108,9 +115,14 @@ function Invoke-HyperVCleanup {
         [string]$TaskName,
         [hashtable]$EmailConfig,
         [string]$Subject,
-        [switch]$RestoreVms
+        [switch]$RestoreVms,
+        [switch]$ResetNetworkAdapters,
+        [object]$NetworkResetState
     )
     $script:CallLog.Add("CleanupRestore=$($VmNames -join ';')")
+    if ($ResetNetworkAdapters) {
+        $script:CallLog.Add("NetworkReset=$(@($NetworkResetState.NetworkResetPending) -join ';')")
+    }
     return $CleanupSucceeds
 }
 function Invoke-HyperVUpdateFailure {
@@ -131,13 +143,18 @@ return [pscustomobject]@{
     Calls = @($script:CallLog)
     StatePhase = [string]$script:State.Phase
     UpdateIds = @($script:State.UpdateIds)
+    NetworkResetPending = @($script:State.NetworkResetPending)
 }
 '@
-        $script:ResumeInvoker = [scriptblock]::Create(
-            $prefix + [Environment]::NewLine +
-            $definitions['Invoke-Resume'].Extent.Text + [Environment]::NewLine +
+        $script:ResumeInvoker = [scriptblock]::Create((@(
+            $prefix
+            $definitions['Get-HyperVObjectProperty'].Extent.Text
+            $definitions['Set-HyperVObjectProperty'].Extent.Text
+            $definitions['Get-NetworkResetPendingVmNames'].Extent.Text
+            $definitions['Merge-NetworkResetPendingVmNames'].Extent.Text
+            $definitions['Invoke-Resume'].Extent.Text
             $suffix
-        )
+        ) -join [Environment]::NewLine))
     }
 
     It 'preserves state without VM or update actions when Hyper-V is not ready' {
@@ -187,6 +204,31 @@ return [pscustomobject]@{
         ($result.Calls -match '^Cleanup').Count | Should -Be 0
     }
 
+    It 'reconnects only VMs pending from an actual script shutdown' {
+        $result = & $script:ResumeInvoker -Phase 'RebootPending' -InitialPendingVms @('VM1')
+        $result.ExitCode | Should -Be 0
+        $result.Calls | Should -Contain 'NetworkReset=VM1'
+        $result.Calls | Should -Not -Contain 'NetworkReset=VM1;VM2'
+    }
+
+    It 'continues a pending network reset without updates or another restart round' {
+        $result = & $script:ResumeInvoker -Phase 'NetworkAdapterReset' -InitialPendingVms @('VM1') -Round 3 -RebootPending $true
+        $result.ExitCode | Should -Be 0
+        $result.Calls | Should -Contain 'NetworkReset=VM1'
+        $result.Calls | Should -Not -Contain 'Restart'
+        ($result.Calls -match '^Install=').Count | Should -Be 0
+        $result.StatePhase | Should -Be 'NetworkAdapterReset'
+    }
+
+    It 'adds only stopped saved VMs to the existing network pending list' {
+        $result = & $script:ResumeInvoker -Phase 'RebootPending' -RebootPending $true -InitialPendingVms @('VM2') -StoppedVms @('VM1', 'NEWVM')
+        $result.ExitCode | Should -Be 0
+        $result.NetworkResetPending.Count | Should -Be 2
+        $result.NetworkResetPending | Should -Contain 'VM1'
+        $result.NetworkResetPending | Should -Contain 'VM2'
+        $result.NetworkResetPending | Should -Not -Contain 'NEWVM'
+    }
+
     It 'returns failure when final VM restore cleanup fails' {
         $result = & $script:ResumeInvoker -Phase 'RebootPending' -CleanupSucceeds $false
         $result.ExitCode | Should -Be 1
@@ -198,6 +240,7 @@ return [pscustomobject]@{
         $result.ExitCode | Should -Be 1
         $result.Calls | Should -Contain 'CleanupRestore=VM1;VM2'
         ($result.Calls -match '^Install=').Count | Should -Be 0
+        ($result.Calls -match '^NetworkReset=').Count | Should -Be 0
         $result.Calls | Should -Not -Contain 'Restart'
     }
 }
