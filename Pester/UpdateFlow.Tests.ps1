@@ -123,7 +123,7 @@ return [pscustomobject]@{
         )
 
         $hypervPrefix = @'
-param($UpdateResult, $State, [switch]$DownloadOnly)
+param($UpdateResult, $State, [switch]$DownloadOnly, [bool]$RestoreSucceeds = $true)
 $script:CallLog = [System.Collections.Generic.List[string]]::new()
 $emailConfig = @{ SendEmail = $false }
 function Write-Log {
@@ -132,6 +132,7 @@ function Write-Log {
 function Invoke-VmRestore {
     param([string[]]$VmNames)
     $script:CallLog.Add('VmRestore')
+    return $RestoreSucceeds
 }
 function Remove-ResumeTask {
     param([string]$TaskName)
@@ -316,6 +317,21 @@ return [pscustomobject]@{
         $result.Calls | Should -Contain 'RemoveState'
         ($result.Calls -contains 'VmRestore') | Should -BeFalse
         ($result.Calls -contains 'WriteState') | Should -BeFalse
+    }
+
+    It 'preserves task and state when restore after a Hyper-V update failure fails' {
+        $updateResult = [pscustomobject]@{
+            ExitCode = 1
+            RebootRequired = $true
+            Outcome = 'Failed'
+            Message = 'Mock failure'
+        }
+        $state = [pscustomobject]@{ Phase = 'Updates'; LastNote = '' }
+        $result = & $script:HyperVFailureInvoker $updateResult $state -RestoreSucceeds $false
+        $result.ExitCode | Should -Be 1
+        $result.Calls | Should -Contain 'VmRestore'
+        $result.Calls | Should -Not -Contain 'RemoveTask'
+        $result.Calls | Should -Not -Contain 'RemoveState'
     }
 
     It 'restores VMs after a completed Hyper-V update failure' {

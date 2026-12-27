@@ -936,31 +936,37 @@ function Invoke-VmRestore {
     $failures = @()
     foreach ($name in $VmNames) {
         try {
-            $vm = Get-VM -Name $name -ErrorAction SilentlyContinue
-            if (-not $vm) {
-                Write-Log -Level Verbose "VM $name existiert nicht mehr - uebersprungen."
+            $vm = @(Get-VM -Name $name -ErrorAction Stop)
+            if ($vm.Count -ne 1) {
+                throw "VM $name wurde nicht eindeutig gefunden; ihr Status ist unbekannt."
+            }
+            if ($vm[0].State -eq 'Running') {
+                Write-Log -Level Verbose "VM $name läuft bereits."
                 continue
             }
-            if ($vm.State -ne 'Off') {
-                Write-Log -Level Verbose "VM $name ist nicht aus (State: $($vm.State)) - uebersprungen."
-                continue
+            if ($vm[0].State -ne 'Off') {
+                throw "VM $name hat den unerwarteten Status '$($vm[0].State)'."
             }
             if ($PSCmdlet.ShouldProcess($name, 'VM starten')) {
                 Start-VM -Name $name -ErrorAction Stop
+                $startedVm = @(Get-VM -Name $name -ErrorAction Stop)
+                if ($startedVm.Count -ne 1 -or $startedVm[0].State -ne 'Running') {
+                    throw "VM $name läuft nach dem Start nicht; ihr Status ist unbekannt."
+                }
                 Write-Log "VM $name wurde gestartet."
             } else {
                 Write-Log "WhatIf: VM $name NICHT gestartet."
             }
         } catch {
-            # Continue with the next VM: a failed start must not block
-            # the remaining VMs or cleanup.
-            Write-Log -Level Warning "Starten von VM $name fehlgeschlagen ($_) - naechste VM."
+            Write-Log -Level Error "Wiederherstellen von VM $name fehlgeschlagen: $_"
             $failures += $name
         }
     }
     if ($failures.Count -gt 0) {
-        Write-Log -Level Warning ("VMs nicht gestartet: {0}" -f ($failures -join ', '))
+        Write-Log -Level Error ("VMs nicht nachweislich gestartet: {0}" -f ($failures -join ', '))
+        return $false
     }
+    return $true
 }
 
 function Get-ResumeTaskArguments {
@@ -1056,10 +1062,29 @@ function Invoke-HyperVCleanup {
         [switch]$RestoreVms
     )
 
+    $restoreSucceeded = $true
     if ($RestoreVms) {
-        Invoke-VmRestore -VmNames $VmNames
+        try {
+            $restoreSucceeded = [bool](Invoke-VmRestore -VmNames $VmNames)
+        }
+        catch {
+            Write-Log -Level Error "VM-Wiederherstellung fehlgeschlagen: $_"
+            $restoreSucceeded = $false
+        }
     }
+    if (-not $restoreSucceeded) {
+        Write-Log -Level Error 'VM-Wiederherstellung nicht erfolgreich. Resume-Task und Zustand bleiben zur erneuten Wiederherstellung erhalten.'
+        if ($EmailConfig.SendEmail) {
+            Send-LogByMail -LogFilePath $script:LogFile `
+                -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Wiederherstellung unvollständig)" `
+                -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
+                -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
+        }
+        return $false
+    }
+
     $taskRemoved = $false
+    $stateRemoved = $false
     try {
         Remove-ResumeTask -TaskName $TaskName
         $taskRemoved = $true
@@ -1070,6 +1095,7 @@ function Invoke-HyperVCleanup {
     if ($taskRemoved) {
         try {
             Remove-UpdateState
+            $stateRemoved = $true
         }
         catch {
             Write-Log -Level Warning "Zustandsdatei konnte nicht entfernt werden: $_"
@@ -1084,6 +1110,7 @@ function Invoke-HyperVCleanup {
             -SmtpServer $EmailConfig.SmtpServer -SmtpPort $EmailConfig.SmtpPort `
             -SmtpFrom $EmailConfig.SmtpFrom -SmtpTo $EmailConfig.SmtpTo -SmtpUser $EmailConfig.SmtpUser
     }
+    return ($taskRemoved -and $stateRemoved)
 }
 
 function Restore-VmsAfterShutdownFailure {
@@ -1142,7 +1169,7 @@ function Invoke-VmShutdownFailure {
 
     if ($restored) {
         if (-not $RebootPending) {
-            Invoke-HyperVCleanup -TaskName $TaskName -EmailConfig $EmailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown$Context fehlgeschlagen, VMs laufen wieder)"
+            Invoke-HyperVCleanup -TaskName $TaskName -EmailConfig $EmailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (VM-Shutdown$Context fehlgeschlagen, VMs laufen wieder)" | Out-Null
             return
         }
         Write-Log -Level Warning 'VMs laufen wieder. Resume-Task und Zustand bleiben wegen des ausstehenden Host-Neustarts erhalten.'
@@ -1777,9 +1804,20 @@ function Invoke-HyperVUpdateFailure {
         }
     }
     else {
-        Invoke-VmRestore -VmNames $VmNames
-        Remove-ResumeTask -TaskName $TaskName
-        Remove-UpdateState
+        $restoreSucceeded = $false
+        try {
+            $restoreSucceeded = [bool](Invoke-VmRestore -VmNames $VmNames)
+        }
+        catch {
+            Write-Log -Level Error -Message "VM-Wiederherstellung fehlgeschlagen: $_"
+        }
+        if ($restoreSucceeded) {
+            Remove-ResumeTask -TaskName $TaskName
+            Remove-UpdateState
+        }
+        else {
+            Write-Log -Level Error -Message 'VM-Wiederherstellung nicht erfolgreich: Resume-Task und Zustand bleiben erhalten.'
+        }
     }
 
     if ($EmailConfig.SendEmail) {
@@ -1854,7 +1892,7 @@ function Invoke-Initial {
     }
     catch {
         Write-Log -Level Error "Windows Update Download nicht abgeschlossen: $_"
-        Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Download fehlgeschlagen)"
+        Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Download fehlgeschlagen)" | Out-Null
         return 1
     }
     if ($downloadResult.ExitCode -ne 0) {
@@ -1865,7 +1903,8 @@ function Invoke-Initial {
     $state.UpdateIds = @($downloadResult.SelectedUpdateIds)
     if ($state.UpdateIds.Count -eq 0 -and -not [bool]$downloadResult.RebootRequired) {
         Write-Log 'Keine Installation und kein Neustart erforderlich - VMs bleiben laufen.'
-        Invoke-HyperVCleanup -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "OK $env:COMPUTERNAME Hyper-V Update (keine Aktion erforderlich)"
+        $cleanupSucceeded = Invoke-HyperVCleanup -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "OK $env:COMPUTERNAME Hyper-V Update (keine Aktion erforderlich)"
+        if (-not $cleanupSucceeded) { return 1 }
         return 0
     }
 
@@ -1877,7 +1916,7 @@ function Invoke-Initial {
     }
     catch {
         Write-Log -Level Error "Resume-Task konnte nicht angelegt werden: $_"
-        Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Resume-Task fehlgeschlagen)"
+        Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Resume-Task fehlgeschlagen)" | Out-Null
         return 1
     }
 
@@ -1903,7 +1942,7 @@ function Invoke-Initial {
         }
         catch {
             Write-Log -Level Error "Windows Update Installation nicht abgeschlossen: $_"
-            Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Installation fehlgeschlagen)"
+            Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Installation fehlgeschlagen)" | Out-Null
             return 1
         }
         if ($updateResult.ExitCode -ne 0) {
@@ -1922,14 +1961,15 @@ function Invoke-Initial {
         }
         catch {
             Write-Log -Level Error "Host-Neustart nicht abgeschlossen: $_"
-            Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Host-Neustart fehlgeschlagen)"
+            Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Host-Neustart fehlgeschlagen)" | Out-Null
             return 1
         }
         return 0
     }
 
     Write-Log 'Installation abgeschlossen, kein Neustart erforderlich - VMs werden wieder gestartet.'
-    Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen"
+    $cleanupSucceeded = Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen"
+    if (-not $cleanupSucceeded) { return 1 }
     return 0
 }
 
@@ -1979,7 +2019,7 @@ function Invoke-Recovery {
     }
 
     Write-Log -Level Error "Update-Lauf in Phase $phase wurde abgebrochen - gespeicherte VMs werden wieder gestartet."
-    Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Recovery aus Phase $phase)"
+    Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Recovery aus Phase $phase)" | Out-Null
     return 1
 }
 
@@ -2008,7 +2048,7 @@ function Invoke-Resume {
 
     if ($round -gt [int]$state.MaxRounds) {
         Write-Log -Level Error ("Maximale Anzahl Neustarts ({0}) ueberschritten - Abbruch." -f $state.MaxRounds)
-        Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (MaxRestartRounds ueberschritten)"
+        Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (MaxRestartRounds ueberschritten)" | Out-Null
         return 1
     }
 
@@ -2047,7 +2087,7 @@ function Invoke-Resume {
         }
         catch {
             Write-Log -Level Error "Windows Update in Runde $round fehlgeschlagen: $_"
-            Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Update in Runde $round fehlgeschlagen)"
+            Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Update in Runde $round fehlgeschlagen)" | Out-Null
             return 1
         }
         if ($updateResult.ExitCode -ne 0) {
@@ -2087,14 +2127,15 @@ function Invoke-Resume {
         }
         catch {
             Write-Log -Level Error "Host-Neustart in Runde $round fehlgeschlagen: $_"
-            Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Host-Neustart in Runde $round fehlgeschlagen)"
+            Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Host-Neustart in Runde $round fehlgeschlagen)" | Out-Null
             return 1
         }
         return 0
     }
 
     Write-Log 'Alle Updates installiert, keine Neustarts ausstehend - VMs werden wieder gestartet.'
-    Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen"
+    $cleanupSucceeded = Invoke-HyperVCleanup -VmNames $savedVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailCfg -Subject "OK $env:COMPUTERNAME Hyper-V Update abgeschlossen"
+    if (-not $cleanupSucceeded) { return 1 }
     return 0
 }
 

@@ -23,6 +23,7 @@ param(
     [bool]$RebootPending = $false,
     [bool]$UpdateRebootRequired = $false,
     [int]$Round = 0,
+    [bool]$CleanupSucceeds = $true,
     [switch]$FailShutdown
 )
 $script:CallLog = [System.Collections.Generic.List[string]]::new()
@@ -103,6 +104,7 @@ function Invoke-HyperVCleanup {
         [switch]$RestoreVms
     )
     $script:CallLog.Add("CleanupRestore=$($VmNames -join ';')")
+    return $CleanupSucceeds
 }
 function Invoke-HyperVUpdateFailure {
     param($UpdateResult, [string[]]$VmNames, $State, [hashtable]$EmailConfig, [string]$TaskName, [int]$Round = 0)
@@ -165,6 +167,12 @@ return [pscustomobject]@{
         $result.Calls[-1] | Should -Be 'ShutdownFailure=VM1;VM2'
         $result.Calls | Should -Not -Contain 'Restart'
         ($result.Calls -match '^Cleanup').Count | Should -Be 0
+    }
+
+    It 'returns failure when final VM restore cleanup fails' {
+        $result = & $script:ResumeInvoker -Phase 'RebootPending' -CleanupSucceeds $false
+        $result.ExitCode | Should -Be 1
+        $result.Calls | Should -Contain 'CleanupRestore=VM1;VM2'
     }
 
     It 'restores VMs when the restart round limit is exceeded' {

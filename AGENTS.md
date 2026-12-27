@@ -36,7 +36,7 @@ Diese Datei ist die dauerhafte Projektgrundlage für künftige Code-Sessions. Ha
 - Ein Timeout vor dem ersten erfolgreichen Download setzt Task und State automatisch zurück, damit der nächste unbeaufsichtigte Lauf ohne manuelle Cleanup-Arbeit starten kann.
 - Nach Beginn der Installation blockiert ein unklarer Timeout-Zustand die automatische Fortsetzung bis zur manuellen Prüfung.
 - `PendingFileRenameOperations` ist nur eine Warnung und löst allein keinen Neustart aus.
-- Unbekannter oder nicht abfragbarer VM-Status zählt nicht als erfolgreiche Wiederherstellung. Keine speziellen Deleted-VM-Sonderregeln einbauen.
+- Unbekannter oder nicht abfragbarer VM-Status zählt nicht als erfolgreiche Wiederherstellung. Keine speziellen Deleted-VM-Sonderregeln einbauen. Task und State werden erst nach nachweislich erfolgreicher Wiederherstellung entfernt; ein Restore-Fehler führt zu Exitcode 1.
 - Skript- und State-Pfade müssen gegen Schreibzugriffe unvertrauenswürdiger Konten geschützt sein. `-RepairPermissions` nur für dedizierte eigene Pfade verwenden; Wurzeln, Systemordner, Benutzerprofile und Reparse Points nicht rekursiv umberechtigen.
 
 ## Hintergrundjobs und Code-Struktur
@@ -70,8 +70,8 @@ Diese Datei ist die dauerhafte Projektgrundlage für künftige Code-Sessions. Ha
 
 ### Noch offen
 
-- Reale Hyper-V-Installation, VM-Shutdown/Wiederherstellung und Multi-Reboot-Abläufe.
-- Reale Download-/Installations-Timeouts, automatische Reset-Pfade und konservative Wiederherstellung nach unklarem WUA-Zustand.
+- Reale Hyper-V-Installation, VM-Shutdown/Wiederherstellung und Multi-Reboot-Abläufe. Ein protokollierter Lauf mit vier erfolgreich installierten Updates und anschließendem VMMS-/Recovery-Fehler muss mit dem Fail-closed-Fix wiederholt werden.
+- Reale Download-/Installations-Timeouts, automatische Reset-Pfade und konservative Wiederherstellung nach unklarem WUA-Zustand. Ein realer Hyper-V-Installationslauf dauerte laut Log 7868 Sekunden trotz `UpdateTimeoutSeconds = 7200`; die Ursache ist noch ungeklärt und separat zu diagnostizieren.
 - Der optionale einmalige NIC-Neustart mit `-RestartNetworkAdapter`.
 - `[ValidateRange(0, 43200)]` erlaubt weiterhin `0` Sekunden und damit einen sofortigen Timeout. Zudem haben beide Resume-Tasks ein Ausführungslimit von 4 Stunden, während `-UpdateTimeoutSeconds` bis zu 43200 Sekunden/12 Stunden erlaubt. Diese Punkte vor einer Änderung mit dem Projektinhaber klären.
 
