@@ -102,6 +102,9 @@ param(
     [ValidateRange(0, 600)]
     [int]$StartupDelaySeconds = 60,
 
+    [ValidateRange(0, 900)]
+    [int]$HyperVReadyTimeoutSeconds = 300,
+
     [ValidateRange(1, 365)]
     [int]$LogRetentionDays = 14,
 
@@ -937,7 +940,7 @@ function Invoke-VmRestore {
     foreach ($name in $VmNames) {
         try {
             $vm = @(Get-VM -Name $name -ErrorAction Stop)
-            if ($vm.Count -ne 1) {
+            if ($vm.Count -ne 1 -or $null -eq $vm[0]) {
                 throw "VM $name wurde nicht eindeutig gefunden; ihr Status ist unbekannt."
             }
             if ($vm[0].State -eq 'Running') {
@@ -950,7 +953,7 @@ function Invoke-VmRestore {
             if ($PSCmdlet.ShouldProcess($name, 'VM starten')) {
                 Start-VM -Name $name -ErrorAction Stop
                 $startedVm = @(Get-VM -Name $name -ErrorAction Stop)
-                if ($startedVm.Count -ne 1 -or $startedVm[0].State -ne 'Running') {
+                if ($startedVm.Count -ne 1 -or $null -eq $startedVm[0] -or $startedVm[0].State -ne 'Running') {
                     throw "VM $name läuft nach dem Start nicht; ihr Status ist unbekannt."
                 }
                 Write-Log "VM $name wurde gestartet."
@@ -1035,6 +1038,49 @@ function Invoke-HostRestart {
     }
 }
 
+function Wait-ForHyperVReady {
+    param(
+        [int]$TimeoutSeconds,
+        [string[]]$RequiredVmNames = @(),
+        [int]$PollSeconds = 10
+    )
+
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastError = ''
+    while ($true) {
+        try {
+            $service = Get-Service -Name 'vmms' -ErrorAction Stop
+            if ($service.Status -ne 'Running') {
+                throw "Der Dienst vmms hat den Status '$($service.Status)'."
+            }
+            if ($RequiredVmNames.Count -eq 0) {
+                $null = Get-VM -ErrorAction Stop
+            }
+            else {
+                foreach ($name in $RequiredVmNames) {
+                    $vm = @(Get-VM -Name $name -ErrorAction Stop)
+                    if ($vm.Count -ne 1 -or $null -eq $vm[0]) {
+                        throw "VM $name ist nicht eindeutig abfragbar."
+                    }
+                }
+            }
+            Write-Log -Level Verbose ("Hyper-V ist nach {0:F1}s bereit." -f $clock.Elapsed.TotalSeconds)
+            return $true
+        }
+        catch {
+            $lastError = [string]$_
+        }
+
+        $remaining = $TimeoutSeconds - $clock.Elapsed.TotalSeconds
+        if ($remaining -le 0) {
+            Write-Log -Level Error ("Hyper-V ist nach {0:F1}s nicht bereit: {1}" -f $clock.Elapsed.TotalSeconds, $lastError)
+            return $false
+        }
+        Write-Log -Level Verbose ("Hyper-V ist noch nicht bereit ({0:F1}s): {1}" -f $clock.Elapsed.TotalSeconds, $lastError)
+        Start-Sleep -Seconds ([int][Math]::Ceiling([Math]::Min($PollSeconds, $remaining)))
+    }
+}
+
 function Register-HyperVResumeTask {
     param([string]$TaskName, [string]$ScriptPath)
 
@@ -1048,6 +1094,7 @@ function Register-HyperVResumeTask {
         LogDirectory             = $LogDirectory
         UpdateTimeoutSeconds     = $UpdateTimeoutSeconds
         StartupDelaySeconds      = $StartupDelaySeconds
+        HyperVReadyTimeoutSeconds = $HyperVReadyTimeoutSeconds
         LogRetentionDays         = $LogRetentionDays
     }
     Add-ResumeTask -TaskName $TaskName -ScriptPath $ScriptPath -Parameters $parameters
@@ -1441,6 +1488,7 @@ function Invoke-WuaUpdateJob {
     ) -join [Environment]::NewLine)
     $jobArguments = @($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, ($RequiredUpdateIds -join ','), [bool]$SkipDownload, $policyInitialization.ToString())
 
+    $jobClock = [System.Diagnostics.Stopwatch]::StartNew()
     $job = Start-Job -Name 'HyperVHostUpdate_WUA' -ScriptBlock {
         param($Filter, [bool]$PreviewOnly, [bool]$DownloadOnly, [string]$RequiredUpdateIdsText, [bool]$SkipDownload, [string]$PolicyInitializationText)
         . ([scriptblock]::Create($PolicyInitializationText))
@@ -1651,9 +1699,13 @@ function Invoke-WuaUpdateJob {
             }
         }
     } -ArgumentList $jobArguments
+    Write-Log -Level Verbose -Message ("WUA-Job {0}: Start-Job-Dauer={1:F3}s." -f $job.Id, $jobClock.Elapsed.TotalSeconds)
+    $waitStartElapsed = $jobClock.Elapsed.TotalSeconds
 
     try {
         $done = Wait-Job -Job $job -Timeout $TimeoutSeconds
+        $waitElapsed = $jobClock.Elapsed.TotalSeconds - $waitStartElapsed
+        Write-Log -Level Verbose -Message ("WUA-Job {0}: Wait-Job-Dauer={1:F3}s; Done={2}; JobState={3}." -f $job.Id, $waitElapsed, [bool]$done, $job.State)
         if (-not $done) {
             Write-Log -Level Error -Message "Windows Update: Timeout nach ${TimeoutSeconds}s ueberschritten - Job wird abgebrochen."
             $timeoutResult = New-WuaUpdateResult -PreviewOnly $PreviewOnly
@@ -1668,6 +1720,11 @@ function Invoke-WuaUpdateJob {
             throw 'Windows Update: Job hat kein Ergebnis geliefert.'
         }
         return $result
+    }
+    catch {
+        $waitElapsed = $jobClock.Elapsed.TotalSeconds - $waitStartElapsed
+        Write-Log -Level Error -Message ("WUA-Job {0}: Wait/Receive nach {1:F3}s fehlgeschlagen: {2}" -f $job.Id, $waitElapsed, $_)
+        throw
     }
     finally {
         Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
@@ -2055,6 +2112,17 @@ function Invoke-Resume {
     if ($StartupDelaySeconds -gt 0) {
         Write-Log "Warte $StartupDelaySeconds Sekunden nach Systemstart (WUA/Netzwerk-Bereitschaft) ..."
         Start-Sleep -Seconds $StartupDelaySeconds
+    }
+
+    if (-not (Wait-ForHyperVReady -TimeoutSeconds $HyperVReadyTimeoutSeconds -RequiredVmNames $savedVms)) {
+        Write-Log -Level Error 'Hyper-V ist nicht bereit. Es erfolgen keine VM- oder Update-Aktionen; Resume-Task und Zustand bleiben erhalten.'
+        if ($emailCfg.SendEmail) {
+            Send-LogByMail -LogFilePath $script:LogFile `
+                -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Hyper-V nicht bereit)" `
+                -SmtpServer $emailCfg.SmtpServer -SmtpPort $emailCfg.SmtpPort `
+                -SmtpFrom $emailCfg.SmtpFrom -SmtpTo $emailCfg.SmtpTo -SmtpUser $emailCfg.SmtpUser
+        }
+        return 1
     }
 
     $state.Round = $round
