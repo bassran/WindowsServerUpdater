@@ -20,8 +20,11 @@ Describe 'Hyper-V resume flow' {
 param(
     [string]$Phase,
     [string[]]$UpdateIds = @(),
+    [string[]]$RetryIds = @(),
     [bool]$RebootPending = $false,
     [bool]$UpdateRebootRequired = $false,
+    [int]$UpdateExitCode = 0,
+    [object[]]$PerUpdateResults = @(),
     [int]$Round = 0,
     [bool]$CleanupSucceeds = $true,
     [bool]$HyperVReady = $true,
@@ -37,6 +40,7 @@ $script:State = [pscustomobject]@{
     AllowForceVmShutdown = $false
     VMs = @('VM1', 'VM2')
     UpdateIds = $UpdateIds
+    RetryUpdateIds = $RetryIds
     NetworkResetPending = $InitialPendingVms
     NetworkAdapterBackups = @()
     NetworkAdapterBackupInitialized = $false
@@ -89,10 +93,11 @@ function Invoke-WindowsUpdate {
     )
     $script:CallLog.Add("Install=$($RequiredUpdateIds -join ';')")
     return [pscustomobject]@{
-        ExitCode = 0
-        Outcome = 'Succeeded'
+        ExitCode = $UpdateExitCode
+        Outcome = if ($UpdateExitCode -eq 0) { 'Succeeded' } else { 'Failed' }
         Message = ''
         RebootRequired = $UpdateRebootRequired
+        UpdateResults = $PerUpdateResults
     }
 }
 function Invoke-VmShutdown {
@@ -108,6 +113,9 @@ function Invoke-VmShutdownFailure {
 }
 function Invoke-HostRestart {
     $script:CallLog.Add('Restart')
+}
+function Clear-WindowsUpdateCache {
+    $script:CallLog.Add('CacheClear')
 }
 function Invoke-HyperVCleanup {
     param(
@@ -143,6 +151,7 @@ return [pscustomobject]@{
     Calls = @($script:CallLog)
     StatePhase = [string]$script:State.Phase
     UpdateIds = @($script:State.UpdateIds)
+    RetryUpdateIds = @($script:State.RetryUpdateIds)
     NetworkResetPending = @($script:State.NetworkResetPending)
 }
 '@
@@ -152,6 +161,8 @@ return [pscustomobject]@{
             $definitions['Set-HyperVObjectProperty'].Extent.Text
             $definitions['Get-NetworkResetPendingVmNames'].Extent.Text
             $definitions['Merge-NetworkResetPendingVmNames'].Extent.Text
+            $definitions['Get-WuaSingleResultClassification'].Extent.Text
+            $definitions['Get-FailedUpdateIds'].Extent.Text
             $definitions['Invoke-Resume'].Extent.Text
             $suffix
         ) -join [Environment]::NewLine))
@@ -181,6 +192,40 @@ return [pscustomobject]@{
         $result.ExitCode | Should -Be 0
         $result.Calls | Should -Contain 'Install='
         $result.Calls | Should -Contain 'CleanupRestore=VM1;VM2'
+    }
+
+    It 'installs only the failed IDs when resuming for the retry after a failure reboot' {
+        $updateId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
+        $result = & $script:ResumeInvoker -Phase 'RebootPending' -RetryIds @($updateId)
+        $result.ExitCode | Should -Be 0
+        $result.Calls | Should -Contain "Install=$updateId"
+        $result.Calls | Should -Contain 'CleanupRestore=VM1;VM2'
+        ($result.RetryUpdateIds -join ';') | Should -Be ''
+    }
+
+    It 'fails the script when the last attempt after the failure reboot fails' {
+        $updateId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
+        $result = & $script:ResumeInvoker -Phase 'RebootPending' -RetryIds @($updateId) -UpdateExitCode 1 -PerUpdateResults @(
+            [pscustomobject]@{ UpdateID = $updateId; InstallHResult = -1; InstallResultCode = 4 }
+        )
+        $result.ExitCode | Should -Be 1
+        ($result.Calls | Where-Object { $_ -like 'Failure=*' }) | Should -Not -BeNullOrEmpty
+        ($result.Calls -contains 'Restart') | Should -BeFalse
+        ($result.Calls -contains 'CacheClear') | Should -BeFalse
+    }
+
+    It 'starts exactly one retry round when a resume installation fails with identifiable failed updates' {
+        $updateId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
+        $result = & $script:ResumeInvoker -Phase 'RebootPending' -UpdateExitCode 1 -PerUpdateResults @(
+            [pscustomobject]@{ UpdateID = $updateId; InstallHResult = -1; InstallResultCode = 4 }
+        )
+        $result.ExitCode | Should -Be 0
+        $result.Calls | Should -Contain 'CacheClear'
+        $result.Calls | Should -Contain 'VmShutdown'
+        $result.Calls | Should -Contain 'Restart'
+        $result.StatePhase | Should -Be 'RebootPending'
+        ($result.RetryUpdateIds -join ';') | Should -Be $updateId
+        ($result.Calls | Where-Object { $_ -like 'Failure=*' }) | Should -BeNullOrEmpty
     }
 
     It 'clears downloaded IDs before another required restart' {

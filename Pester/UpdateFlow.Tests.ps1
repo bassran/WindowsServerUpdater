@@ -21,10 +21,10 @@ Describe 'Update flow safety' {
         }
 
         $fullPrefix = @'
-param([object[]]$UpdateResults, [int]$ElapsedSeconds = 0)
+param([object[]]$UpdateResults, [int]$ElapsedSeconds = 0, [string[]]$RetryIds = @())
 $UpdateFilterString = 'IsInstalled=0 and IsHidden=0'
 $UpdateTimeoutSeconds = 7200
-$script:State = [pscustomobject]@{ Phase = 'Updates'; LastNote = '' }
+$script:State = [pscustomobject]@{ Phase = 'Updates'; LastNote = ''; RetryUpdateIds = $RetryIds }
 $script:CallLog = [System.Collections.Generic.List[string]]::new()
 $script:ResultIndex = 0
 $script:Now = [datetime]'2026-01-01'
@@ -56,6 +56,9 @@ function Invoke-HostRestart {
     $script:CallLog.Add('Restart')
     return $true
 }
+function Clear-WindowsUpdateCache {
+    $script:CallLog.Add('CacheClear')
+}
 function Invoke-Cleanup {
     $script:CallLog.Add('Cleanup')
     return 0
@@ -73,10 +76,13 @@ return [pscustomobject]@{
     ExitCode = $exitCode
     Calls = @($script:CallLog)
     WuaCalls = @($script:CallLog | Where-Object { $_ -like 'WUA=*' })
+    RetryIds = @($script:State.RetryUpdateIds)
 }
 '@
         $script:FullUpdatesInvoker = [scriptblock]::Create(
             $fullPrefix + [Environment]::NewLine +
+            $script:Definitions['WindowsUpdateFull.ps1']['Get-WuaSingleResultClassification'].Extent.Text + [Environment]::NewLine +
+            $script:Definitions['WindowsUpdateFull.ps1']['Get-FailedUpdateIds'].Extent.Text + [Environment]::NewLine +
             $script:Definitions['WindowsUpdateFull.ps1']['Invoke-Updates'].Extent.Text +
             [Environment]::NewLine + $fullSuffix
         )
@@ -159,9 +165,35 @@ return [pscustomobject]@{
             $script:Definitions['Update-HyperVHost.ps1']['Invoke-HyperVUpdateFailure'].Extent.Text +
             [Environment]::NewLine + $hypervSuffix
         )
+
+        function New-FlowUpdateResult {
+            param(
+                [int]$ExitCode,
+                [bool]$RebootRequired = $false,
+                [string[]]$SelectedUpdateIds = @(),
+                [object[]]$PerUpdateResults = @()
+            )
+            return [pscustomobject]@{
+                ExitCode = $ExitCode
+                RebootRequired = $RebootRequired
+                Outcome = 'Mock'
+                Message = 'Mock'
+                SelectedUpdateIds = $SelectedUpdateIds
+                UpdateResults = $PerUpdateResults
+            }
+        }
+
+        function New-FlowPerUpdateResult {
+            param([string]$UpdateID, [object]$InstallHResult, [object]$InstallResultCode)
+            return [pscustomobject]@{
+                UpdateID = $UpdateID
+                InstallHResult = $InstallHResult
+                InstallResultCode = $InstallResultCode
+            }
+        }
     }
 
-    It 'does not reboot a general server after update failure or partial success' {
+    It 'does not reboot a general server after a download failure' {
         foreach ($exitCode in @(1, 3)) {
             $updateResult = [pscustomobject]@{
                 ExitCode = $exitCode
@@ -220,6 +252,7 @@ return [pscustomobject]@{
         $result.Calls | Should -Contain 'Timeout'
         ($result.Calls -contains 'Failure=4') | Should -BeFalse
         ($result.Calls -contains 'Restart') | Should -BeFalse
+        ($result.Calls -contains 'CacheClear') | Should -BeFalse
         $result.WuaCalls.Count | Should -Be 2
     }
 
@@ -284,6 +317,66 @@ return [pscustomobject]@{
         $result.ExitCode | Should -Be 0
         $result.Calls | Should -Contain 'Cleanup'
         ($result.Calls -contains 'Restart') | Should -BeFalse
+    }
+
+    It 'restarts for exactly one retry when the installation fails with identifiable failed updates' {
+        $downloadResult = New-FlowUpdateResult -ExitCode 0 -SelectedUpdateIds @('update-1', 'update-2')
+        $installResult = New-FlowUpdateResult -ExitCode 1 -RebootRequired $true -PerUpdateResults @(
+            (New-FlowPerUpdateResult -UpdateID 'update-1' -InstallHResult 0 -InstallResultCode 2)
+            (New-FlowPerUpdateResult -UpdateID 'update-2' -InstallHResult -1 -InstallResultCode 4)
+        )
+        $result = & $script:FullUpdatesInvoker -UpdateResults @($downloadResult, $installResult)
+        $result.ExitCode | Should -Be 0
+        $result.Calls | Should -Contain 'CacheClear'
+        $result.Calls | Should -Contain 'RegisterResume'
+        $result.Calls | Should -Contain 'Restart'
+        ($result.Calls | Where-Object { $_ -like 'Failure=*' }) | Should -BeNullOrEmpty
+        ($result.Calls -contains 'Cleanup') | Should -BeFalse
+        ($result.RetryIds -join ';') | Should -Be 'update-2'
+    }
+
+    It 'fails without reboot when an installation failure has no identifiable failed updates' {
+        $downloadResult = New-FlowUpdateResult -ExitCode 0 -SelectedUpdateIds @('update-1')
+        $installResult = New-FlowUpdateResult -ExitCode 1 -RebootRequired $true
+        $result = & $script:FullUpdatesInvoker -UpdateResults @($downloadResult, $installResult)
+        $result.ExitCode | Should -Be 1
+        $result.Calls | Should -Contain 'Failure=1'
+        ($result.Calls -contains 'Restart') | Should -BeFalse
+        ($result.Calls -contains 'CacheClear') | Should -BeFalse
+    }
+
+    It 'fails the script when the last installation attempt after the reboot fails' {
+        $downloadResult = New-FlowUpdateResult -ExitCode 0 -SelectedUpdateIds @('update-2')
+        $installResult = New-FlowUpdateResult -ExitCode 1 -PerUpdateResults @(
+            (New-FlowPerUpdateResult -UpdateID 'update-2' -InstallHResult -1 -InstallResultCode 4)
+        )
+        $result = & $script:FullUpdatesInvoker -UpdateResults @($downloadResult, $installResult) -RetryIds @('update-2')
+        $result.ExitCode | Should -Be 1
+        $result.Calls | Should -Contain 'Failure=1'
+        ($result.Calls -contains 'Restart') | Should -BeFalse
+        ($result.Calls -contains 'CacheClear') | Should -BeFalse
+        $result.WuaCalls[0] | Should -Be 'WUA=Download:True;Skip:False;Timeout:7200;Ids:update-2'
+        $result.WuaCalls[1] | Should -Be 'WUA=Download:False;Skip:True;Timeout:7200;Ids:update-2'
+    }
+
+    It 'cleans up when the retry after the reboot succeeds' {
+        $downloadResult = New-FlowUpdateResult -ExitCode 0 -SelectedUpdateIds @('update-2')
+        $installResult = New-FlowUpdateResult -ExitCode 0
+        $result = & $script:FullUpdatesInvoker -UpdateResults @($downloadResult, $installResult) -RetryIds @('update-2')
+        $result.ExitCode | Should -Be 0
+        $result.Calls | Should -Contain 'Cleanup'
+        ($result.Calls -contains 'Restart') | Should -BeFalse
+        ($result.RetryIds -join ';') | Should -Be ''
+    }
+
+    It 'restarts again when the successful retry still requires a reboot' {
+        $downloadResult = New-FlowUpdateResult -ExitCode 0 -SelectedUpdateIds @('update-2')
+        $installResult = New-FlowUpdateResult -ExitCode 0 -RebootRequired $true
+        $result = & $script:FullUpdatesInvoker -UpdateResults @($downloadResult, $installResult) -RetryIds @('update-2')
+        $result.ExitCode | Should -Be 0
+        $result.Calls | Should -Contain 'RegisterResume'
+        $result.Calls | Should -Contain 'Restart'
+        ($result.RetryIds -join ';') | Should -Be ''
     }
 
     It 'does not restore VMs after an unclear Hyper-V WUA state' {

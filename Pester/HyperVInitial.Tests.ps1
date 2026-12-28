@@ -98,6 +98,9 @@ function Invoke-HostRestart {
     $script:CallLog.Add('Restart')
     if ($FailRestart) { throw 'Mock restart failure' }
 }
+function Clear-WindowsUpdateCache {
+    $script:CallLog.Add('CacheClear')
+}
 function Invoke-HyperVCleanup {
     param(
         [string[]]$VmNames = @(),
@@ -136,6 +139,7 @@ return [pscustomobject]@{
     ExitCode = $exitCode
     Calls = @($script:CallLog)
     NetworkResetPending = @($script:LastState.NetworkResetPending)
+    RetryUpdateIds = @($script:LastState.RetryUpdateIds)
 }
 '@
         $script:InitialInvoker = [scriptblock]::Create((@(
@@ -144,6 +148,8 @@ return [pscustomobject]@{
             $definitions['Set-HyperVObjectProperty'].Extent.Text
             $definitions['Get-NetworkResetPendingVmNames'].Extent.Text
             $definitions['Merge-NetworkResetPendingVmNames'].Extent.Text
+            $definitions['Get-WuaSingleResultClassification'].Extent.Text
+            $definitions['Get-FailedUpdateIds'].Extent.Text
             $definitions['Invoke-Initial'].Extent.Text
             $suffix
         ) -join [Environment]::NewLine))
@@ -204,7 +210,8 @@ return [pscustomobject]@{
             param(
                 [int]$ExitCode = 0,
                 [string[]]$SelectedUpdateIds = @(),
-                [bool]$RebootRequired = $false
+                [bool]$RebootRequired = $false,
+                [object[]]$PerUpdateResults = @()
             )
             return [pscustomobject]@{
                 ExitCode = $ExitCode
@@ -212,6 +219,7 @@ return [pscustomobject]@{
                 RebootRequired = $RebootRequired
                 Outcome = if ($ExitCode -eq 0) { 'Succeeded' } else { 'Unknown' }
                 Message = ''
+                UpdateResults = $PerUpdateResults
             }
         }
     }
@@ -304,6 +312,23 @@ return [pscustomobject]@{
         $result.Calls | Should -Contain 'Restart'
         $result.Calls | Should -Contain 'CleanupRestore=VM1'
         ($result.Calls -match '^NetworkReset=').Count | Should -Be 0
+    }
+
+    It 'restarts for exactly one retry when the installation fails with identifiable failed updates' {
+        $updateId = '8f3c2f6d-72f2-4f3d-9f3f-2f28f3f0f111'
+        $result = & $script:InitialInvoker -UpdateResults @(
+            (New-InitialUpdateResult -SelectedUpdateIds @($updateId)),
+            (New-InitialUpdateResult -ExitCode 1 -RebootRequired $true -PerUpdateResults @(
+                [pscustomobject]@{ UpdateID = $updateId; InstallHResult = -1; InstallResultCode = 4 }
+            ))
+        )
+        $result.ExitCode | Should -Be 0
+        $result.Calls | Should -Contain 'CacheClear'
+        $result.Calls | Should -Contain 'Restart'
+        $result.Calls | Should -Contain 'State=RebootPending'
+        ($result.Calls | Where-Object { $_ -like 'Failure=*' }) | Should -BeNullOrEmpty
+        ($result.Calls -match '^Cleanup').Count | Should -Be 0
+        ($result.RetryUpdateIds -join ';') | Should -Be $updateId
     }
 
     It 'does not change tasks, state, VMs, or updates under WhatIf' {
