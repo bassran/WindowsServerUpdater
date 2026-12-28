@@ -3,8 +3,9 @@
 #  WindowsUpdateFull.ps1
 # .SYNOPSIS: Performs a state-based Windows system update with resume handling.
 #            Installs only allowlisted Microsoft updates via the
-#            native WUA COM API (no external module required). Restarts only
-#            when pending, and a status email is sent to the specified recipient.
+#            native WUA COM API (no external module required). Restarts when
+#            pending or once to retry failed updates, and a status email is
+#            sent to the specified recipient.
 # .REQUIRES: Windows 10 Version 1809 or higher, Windows Server 2019 or higher, PowerShell 5.1 or higher
 # .AUTHOR:   bassran
 # .REVISION: 12/25/2026
@@ -755,6 +756,7 @@ function New-UpdateState {
         LogFile = $logFile
         LastNote = ''
         RestartNetworkAdapter = @($RestartNetworkAdapter)
+        RetryUpdateIds = @()
     }
 }
 
@@ -1072,6 +1074,57 @@ function Get-WuaOperationOutcome {
         WarningCount = $warningCount
         UnknownCount = $unknownCount
         InProgressCount = $inProgressCount
+    }
+}
+
+function Get-FailedUpdateIds {
+    param($UpdateResult)
+
+    $failedIds = @()
+    if ($null -eq $UpdateResult) {
+        return $failedIds
+    }
+    foreach ($update in @($UpdateResult.UpdateResults)) {
+        if ($null -eq $update) {
+            continue
+        }
+        $classification = Get-WuaSingleResultClassification -HResult $update.InstallHResult -ResultCode $update.InstallResultCode
+        if (@('Failed', 'Aborted') -contains $classification -and -not [string]::IsNullOrWhiteSpace([string]$update.UpdateID)) {
+            $failedIds += [string]$update.UpdateID
+        }
+    }
+    return @($failedIds | Select-Object -Unique)
+}
+
+function Clear-WindowsUpdateCache {
+    Write-Log 'Fehlerbehandlung: Windows-Update-Downloadcache (SoftwareDistribution\Download) wird geleert.' 'WARN'
+    $cacheDirectory = Join-Path $env:windir 'SoftwareDistribution\Download'
+    $stoppedServices = @()
+    try {
+        foreach ($serviceName in @('wuauserv', 'bits')) {
+            $service = Get-Service -Name $serviceName -ErrorAction Stop
+            if ($service.Status -ne 'Stopped') {
+                Stop-Service -Name $serviceName -Force -ErrorAction Stop
+                $stoppedServices += $serviceName
+            }
+        }
+        if (Test-Path -LiteralPath $cacheDirectory) {
+            Get-ChildItem -LiteralPath $cacheDirectory -Force | Remove-Item -Recurse -Force -ErrorAction Stop
+        }
+        Write-Log 'Downloadcache geleert; der Wiederholungsversuch laedt die Updates erneut herunter.' 'INFO'
+    }
+    catch {
+        Write-Log ("Downloadcache konnte nicht vollstaendig geleert werden: $_") 'WARN'
+    }
+    finally {
+        foreach ($serviceName in $stoppedServices) {
+            try {
+                Start-Service -Name $serviceName -ErrorAction Stop
+            }
+            catch {
+                Write-Log ("Dienst ${serviceName} konnte nicht neu gestartet werden: $_") 'WARN'
+            }
+        }
     }
 }
 
@@ -1527,13 +1580,25 @@ function Invoke-Updates {
     }
 
     try {
+        $retryUpdateIds = @()
+        if ($null -ne $script:State.PSObject.Properties['RetryUpdateIds']) {
+            $retryUpdateIds = @($script:State.RetryUpdateIds | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        }
+        $isRetry = $retryUpdateIds.Count -gt 0
+        if ($isRetry) {
+            Write-Log "Wiederholungsversuch nach Neustart fuer $($retryUpdateIds.Count) zuvor fehlgeschlagene(s) Update(s)." 'WARN'
+        }
+
         $deadline = (Get-Date).AddSeconds($UpdateTimeoutSeconds)
-        $downloadResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds -DownloadOnly
+        $downloadResult = Invoke-WindowsUpdate -Filter $UpdateFilterString -TimeoutSeconds $UpdateTimeoutSeconds -DownloadOnly -RequiredUpdateIds $retryUpdateIds
         if ($downloadResult.ExitCode -ne 0) {
             if ([bool]$downloadResult.RebootRequired) {
                 Write-Log 'Neustart erforderlich; wegen des Download-Fehlers erfolgt kein automatischer Neustart.' 'WARN'
             }
             $failureMessage = "Windows Update download ended with outcome '$($downloadResult.Outcome)' (ExitCode=$($downloadResult.ExitCode)). $($downloadResult.Message)"
+            if ($isRetry) {
+                $failureMessage = "Letzter Installationsversuch nach Neustart abgebrochen. $failureMessage"
+            }
             return Invoke-Failure -Message $failureMessage -ExitCode ([int]$downloadResult.ExitCode)
         }
 
@@ -1551,11 +1616,36 @@ function Invoke-Updates {
             if ([int]$updateResult.ExitCode -eq 4) {
                 return Invoke-UpdateTimeout -UpdateResult $updateResult
             }
+            if ($isRetry) {
+                $failureMessage = "Letzter Installationsversuch nach Neustart fehlgeschlagen: Windows Update ended with outcome '$($updateResult.Outcome)' (ExitCode=$($updateResult.ExitCode)). $($updateResult.Message)"
+                return Invoke-Failure -Message $failureMessage -ExitCode ([int]$updateResult.ExitCode)
+            }
+            if ([int]$updateResult.ExitCode -eq 1) {
+                $failedUpdateIds = @(Get-FailedUpdateIds -UpdateResult $updateResult)
+                if ($failedUpdateIds.Count -gt 0) {
+                    Write-Log "Update-Fehler bei $($failedUpdateIds.Count) Update(s): Downloadcache wird geleert, danach folgen ein Neustart und genau ein Wiederholungsversuch. Erst wenn auch dieser fehlschlaegt, gilt das Skript als fehlgeschlagen." 'WARN'
+                    Clear-WindowsUpdateCache
+                    $script:State.RetryUpdateIds = $failedUpdateIds
+                    $script:State.Phase = 'RebootPending'
+                    $script:State.LastNote = 'Update-Fehler: Neustart und ein Wiederholungsversuch fuer fehlgeschlagene Updates'
+                    Write-UpdateState $script:State
+                    Register-UpdateResume
+                    if (-not (Invoke-HostRestart)) {
+                        return Invoke-Failure -Message 'Neustart abgebrochen: Host-Neustart wurde nicht bestaetigt.'
+                    }
+                    return 0
+                }
+            }
             if ([bool]$updateResult.RebootRequired) {
                 Write-Log 'Neustart erforderlich; wegen des Update-Fehlers erfolgt kein automatischer Neustart.' 'WARN'
             }
             $failureMessage = "Windows Update ended with outcome '$($updateResult.Outcome)' (ExitCode=$($updateResult.ExitCode)). $($updateResult.Message)"
             return Invoke-Failure -Message $failureMessage -ExitCode ([int]$updateResult.ExitCode)
+        }
+
+        if ($isRetry) {
+            $script:State.RetryUpdateIds = @()
+            Write-Log 'Wiederholungsversuch nach Neustart erfolgreich abgeschlossen.' 'INFO'
         }
 
         if ([bool]$updateResult.RebootRequired) {

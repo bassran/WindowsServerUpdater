@@ -13,6 +13,10 @@
          Only when no reboot is pending anymore are previously running VMs restarted. For VMs stopped
          by the script, connected virtual NICs are then disconnected and reconnected to their saved
          switches before the task and state are removed.
+      6. If single updates fail clearly during installation (exit code 1), the script does not abort:
+         the WUA download cache is cleared, the host reboots once, and exactly one retry of only the
+         failed update IDs follows with the VMs kept stopped. Only if this last attempt fails too,
+         the run is treated as failed and the VMs are restored.
 
     Logging:
       All actions (Info/Verbose/Warning/Error) are written to
@@ -1750,6 +1754,57 @@ function Get-WuaOperationOutcome {
     }
 }
 
+function Get-FailedUpdateIds {
+    param($UpdateResult)
+
+    $failedIds = @()
+    if ($null -eq $UpdateResult) {
+        return $failedIds
+    }
+    foreach ($update in @($UpdateResult.UpdateResults)) {
+        if ($null -eq $update) {
+            continue
+        }
+        $classification = Get-WuaSingleResultClassification -HResult $update.InstallHResult -ResultCode $update.InstallResultCode
+        if (@('Failed', 'Aborted') -contains $classification -and -not [string]::IsNullOrWhiteSpace([string]$update.UpdateID)) {
+            $failedIds += [string]$update.UpdateID
+        }
+    }
+    return @($failedIds | Select-Object -Unique)
+}
+
+function Clear-WindowsUpdateCache {
+    Write-Log -Level Warning -Message 'Fehlerbehandlung: Windows-Update-Downloadcache (SoftwareDistribution\Download) wird geleert.'
+    $cacheDirectory = Join-Path $env:windir 'SoftwareDistribution\Download'
+    $stoppedServices = @()
+    try {
+        foreach ($serviceName in @('wuauserv', 'bits')) {
+            $service = Get-Service -Name $serviceName -ErrorAction Stop
+            if ($service.Status -ne 'Stopped') {
+                Stop-Service -Name $serviceName -Force -ErrorAction Stop
+                $stoppedServices += $serviceName
+            }
+        }
+        if (Test-Path -LiteralPath $cacheDirectory) {
+            Get-ChildItem -LiteralPath $cacheDirectory -Force | Remove-Item -Recurse -Force -ErrorAction Stop
+        }
+        Write-Log -Level Info -Message 'Downloadcache geleert; der Wiederholungsversuch lädt die Updates erneut herunter.'
+    }
+    catch {
+        Write-Log -Level Warning -Message "Downloadcache konnte nicht vollständig geleert werden: $_"
+    }
+    finally {
+        foreach ($serviceName in $stoppedServices) {
+            try {
+                Start-Service -Name $serviceName -ErrorAction Stop
+            }
+            catch {
+                Write-Log -Level Warning -Message "Dienst ${serviceName} konnte nicht neu gestartet werden: $_"
+            }
+        }
+    }
+}
+
 function New-WuaUpdateResult {
     param([bool]$PreviewOnly = $false)
 
@@ -2277,6 +2332,7 @@ function Invoke-Initial {
         AllowForceVmShutdown = [bool]$AllowForceVmShutdown
         VMs        = @($allVms)
         UpdateIds  = @()
+        RetryUpdateIds = @()
         NetworkResetPending = @()
         NetworkAdapterBackups = @()
         NetworkAdapterBackupInitialized = $false
@@ -2371,6 +2427,26 @@ function Invoke-Initial {
             return 1
         }
         if ($updateResult.ExitCode -ne 0) {
+            if ([int]$updateResult.ExitCode -eq 1) {
+                $failedUpdateIds = @(Get-FailedUpdateIds -UpdateResult $updateResult)
+                if ($failedUpdateIds.Count -gt 0) {
+                    Write-Log -Level Warning -Message "Update-Fehler bei $($failedUpdateIds.Count) Update(s): Downloadcache wird geleert, danach folgen ein Host-Neustart und genau ein Wiederholungsversuch bei gestoppten VMs. Erst wenn auch dieser fehlschlägt, gilt das Skript als fehlgeschlagen."
+                    Clear-WindowsUpdateCache
+                    $state.RetryUpdateIds = $failedUpdateIds
+                    $state.Phase = 'RebootPending'
+                    $state.LastNote = 'Update-Fehler: Neustart und ein Wiederholungsversuch für fehlgeschlagene Updates'
+                    Write-UpdateState $state
+                    try {
+                        Invoke-HostRestart
+                    }
+                    catch {
+                        Write-Log -Level Error "Host-Neustart nicht abgeschlossen: $_"
+                        Invoke-HyperVCleanup -VmNames $allVms -RestoreVms -TaskName $ResumeTaskName -EmailConfig $emailConfig -Subject "ERROR $env:COMPUTERNAME Hyper-V Update (Host-Neustart fehlgeschlagen)" | Out-Null
+                        return 1
+                    }
+                    return 0
+                }
+            }
             $failureExitCode = Invoke-HyperVUpdateFailure -UpdateResult $updateResult -VmNames $allVms -State $state -EmailConfig $emailConfig -TaskName $ResumeTaskName
             return $failureExitCode
         }
@@ -2510,6 +2586,16 @@ function Invoke-Resume {
         $requiredUpdateIds = @($state.UpdateIds | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     }
 
+    $retryUpdateIds = @()
+    if ($null -ne $state.PSObject.Properties['RetryUpdateIds']) {
+        $retryUpdateIds = @($state.RetryUpdateIds | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $isRetry = $retryUpdateIds.Count -gt 0
+    if ($isRetry) {
+        $requiredUpdateIds = $retryUpdateIds
+        Write-Log -Level Warning -Message "Wiederholungsversuch nach Neustart für $($retryUpdateIds.Count) zuvor fehlgeschlagene(s) Update(s). Schlägt dieser letzte Versuch fehl, wird das Skript als fehlgeschlagen behandelt."
+    }
+
     $restartRequired = $false
     if (Test-RebootPending) {
         Write-Log 'Neustart weiterhin erforderlich (Reboot-Pending-Flag) - Host wird erneut neu gestartet.'
@@ -2534,12 +2620,32 @@ function Invoke-Resume {
             return 1
         }
         if ($updateResult.ExitCode -ne 0) {
-            $failureExitCode = Invoke-HyperVUpdateFailure -UpdateResult $updateResult -VmNames $savedVms -State $state -EmailConfig $emailCfg -TaskName $ResumeTaskName -Round $round
-            return $failureExitCode
+            if ($isRetry) {
+                Write-Log -Level Error 'Letzter Installationsversuch nach dem Neustart fehlgeschlagen - das Skript wird als fehlgeschlagen behandelt.'
+            }
+            elseif ([int]$updateResult.ExitCode -eq 1) {
+                $failedUpdateIds = @(Get-FailedUpdateIds -UpdateResult $updateResult)
+                if ($failedUpdateIds.Count -gt 0) {
+                    Write-Log -Level Warning -Message "Update-Fehler in Runde $round bei $($failedUpdateIds.Count) Update(s): Downloadcache wird geleert, danach folgen ein Host-Neustart und genau ein Wiederholungsversuch. Erst wenn auch dieser fehlschlägt, gilt das Skript als fehlgeschlagen."
+                    Clear-WindowsUpdateCache
+                    $state.RetryUpdateIds = $failedUpdateIds
+                    $restartRequired = $true
+                }
+            }
+            if (-not $restartRequired) {
+                $failureExitCode = Invoke-HyperVUpdateFailure -UpdateResult $updateResult -VmNames $savedVms -State $state -EmailConfig $emailCfg -TaskName $ResumeTaskName -Round $round
+                return $failureExitCode
+            }
         }
-        if ([bool]$updateResult.RebootRequired) {
-            Write-Log 'Weitere Updates installiert - Neustart erforderlich.'
-            $restartRequired = $true
+        else {
+            if ($isRetry) {
+                $state.RetryUpdateIds = @()
+                Write-Log -Level Info -Message 'Wiederholungsversuch nach Neustart erfolgreich abgeschlossen.'
+            }
+            if ([bool]$updateResult.RebootRequired) {
+                Write-Log 'Weitere Updates installiert - Neustart erforderlich.'
+                $restartRequired = $true
+            }
         }
     }
 

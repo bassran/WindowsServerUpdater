@@ -39,6 +39,7 @@ Diese Datei ist die dauerhafte Projektgrundlage für künftige Code-Sessions. Ha
 - Unbekannter oder nicht abfragbarer VM-Status zählt nicht als erfolgreiche Wiederherstellung. Keine speziellen Deleted-VM-Sonderregeln einbauen. Task und State werden erst nach nachweislich erfolgreicher Wiederherstellung entfernt; ein Restore-Fehler führt zu Exitcode 1.
 - Vor Resume-Aktionen nach einem Neustart mit `-HyperVReadyTimeoutSeconds` begrenzt auf `vmms` und die Abfragbarkeit aller gespeicherten VMs warten. Keinen Dienst automatisch starten; bei Timeout keine VM-/Update-Aktionen ausführen und Task/State unverändert erhalten.
 - Skript- und State-Pfade müssen gegen Schreibzugriffe unvertrauenswürdiger Konten geschützt sein. `-RepairPermissions` nur für dedizierte eigene Pfade verwenden; Wurzeln, Systemordner, Benutzerprofile und Reparse Points nicht rekursiv umberechtigen.
+- Eindeutige Installationsfehler einzelner Updates (ExitCode 1) brechen den Lauf nicht mehr ab: `Get-FailedUpdateIds` sammelt die fehlgeschlagenen Update-IDs aus den Einzelergebnissen, sie werden im State (`RetryUpdateIds`) persistiert, `Clear-WindowsUpdateCache` leert best-effort den WUA-Downloadcache (`SoftwareDistribution\Download`, Dienste `wuauserv`/`bits` nur kurz stoppen, wenn sie liefen, danach wieder starten), und nach einem Host-Neustart folgt genau ein Wiederholungsversuch nur dieser IDs. Schlägt dieser letzte Versuch fehl, endet der Lauf wie bisher als fehlgeschlagen (Hyper-V: VM-Restore). Timeouts (ExitCode 4), unklare Stati (ExitCode 3) und Download-Fehler bleiben unverändert fail-closed beziehungsweise Abbruch. Keine automatische Tiefenreparatur (DISM/SFC/WU-Reset) – manueller Eskalationsschritt. Bei Hyper-V bleiben die VMs während Neustart und Retry gestoppt.
 
 ## Hintergrundjobs und Code-Struktur
 
@@ -80,6 +81,8 @@ Diese Datei ist die dauerhafte Projektgrundlage für künftige Code-Sessions. Ha
 - PR #17 ist in `main` gemergt. Seine CI lief mit jeweils 107 bestandenen Tests unter PowerShell 7 und Windows PowerShell 5.1; PSScriptAnalyzer bestand ebenfalls.
 
 ### Noch offen
+
+- Die neue Update-Fehlerbehandlung (Downloadcache-Leerung mit Dienst-Stopp/-Start, Host-Neustart, genau ein Wiederholungsversuch der fehlgeschlagenen IDs) ist nur gemockt getestet. Auf einem Windows-Testsystem real prüfen: Fehlerfall wie 0x800F0983/0x80070306, Cache-Leerung, Retry nach Neustart, Fehlschlag des letzten Versuchs (Hyper-V: VM-Restore, VMs bleiben bis dahin gestoppt).
 
 - Reale Hyper-V-Installation, VM-Shutdown/Wiederherstellung und Multi-Reboot-Abläufe. Ein protokollierter Lauf mit vier erfolgreich installierten Updates und anschließendem VMMS-/Recovery-Fehler muss mit Fail-closed-Restore und der neuen Bereitschaftsprüfung wiederholt werden.
 - Der neue Hyper-V-NIC-Reconnect ist nur gemockt getestet. Auf einem Windows-Testhost mit Snapshot/Backup und kleiner VM-Auswahl prüfen: nur tatsächlich gestoppte VMs sind betroffen, Switch/MAC/MAC-Typ/VLAN bleiben identisch, bereits getrennte NICs bleiben getrennt, nach dem letzten Boot wird die Netzwerkkategorie wieder „Domäne“ statt „Privat“ erkannt, und ein erzwungener Connect-Fehler beweist Rollback sowie die Fortsetzung aus `NetworkAdapterReset`. Host-NICs und `WindowsUpdateFull.ps1` dürfen nicht verändert werden.

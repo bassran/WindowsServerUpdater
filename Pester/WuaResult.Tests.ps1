@@ -33,6 +33,8 @@ Describe 'WUA result evaluation' {
                 'ConvertTo-HResultText',
                 'Get-WuaSingleResultClassification',
                 'Get-WuaOperationOutcome',
+                'Get-FailedUpdateIds',
+                'Clear-WindowsUpdateCache',
                 'New-WuaUpdateResult'
             )) {
                 if (-not $definitions.ContainsKey($requiredFunction)) {
@@ -65,11 +67,19 @@ Describe 'WUA result evaluation' {
                 'New-WuaUpdateResult -PreviewOnly $PreviewOnly'
             ) -join [Environment]::NewLine)
 
+            $failedIdsInvoker = [scriptblock]::Create(@(
+                'param($UpdateResult)'
+                $definitions['Get-WuaSingleResultClassification'].Extent.Text
+                $definitions['Get-FailedUpdateIds'].Extent.Text
+                'Get-FailedUpdateIds -UpdateResult $UpdateResult'
+            ) -join [Environment]::NewLine)
+
             $script:Invokers[$scriptName] = @{
                 Classification = $classificationInvoker
                 Outcome = $outcomeInvoker
                 HResult = $hresultInvoker
                 NewResult = $resultInvoker
+                FailedIds = $failedIdsInvoker
             }
         }
 
@@ -268,6 +278,148 @@ Describe 'WUA result evaluation' {
         foreach ($scriptName in $script:ScriptPaths.Keys) {
             $script:ScriptTexts[$scriptName] | Should -Match 'UpdateTimeout' -Because $scriptName
             $script:ScriptTexts[$scriptName] | Should -Match 'automatischer Lauf blockiert' -Because $scriptName
+        }
+    }
+
+    It 'collects only failed or aborted update IDs for the retry' {
+        foreach ($scriptName in $script:Invokers.Keys) {
+            $updateResult = [pscustomobject]@{
+                UpdateResults = @(
+                    [pscustomobject]@{ UpdateID = 'id-failed'; InstallHResult = -1; InstallResultCode = 4 }
+                    [pscustomobject]@{ UpdateID = 'id-ok'; InstallHResult = 0; InstallResultCode = 2 }
+                    [pscustomobject]@{ UpdateID = 'id-aborted'; InstallHResult = 0; InstallResultCode = 5 }
+                    [pscustomobject]@{ UpdateID = 'id-warning'; InstallHResult = 2359299; InstallResultCode = 2 }
+                    [pscustomobject]@{ UpdateID = 'id-failed'; InstallHResult = -1; InstallResultCode = 4 }
+                )
+            }
+            $ids = @(& $script:Invokers[$scriptName].FailedIds $updateResult)
+            $ids.Count | Should -Be 2 -Because $scriptName
+            $ids | Should -Contain 'id-failed' -Because $scriptName
+            $ids | Should -Contain 'id-aborted' -Because $scriptName
+        }
+    }
+
+    It 'returns no retry IDs without failed per-update results' {
+        foreach ($scriptName in $script:Invokers.Keys) {
+            @(& $script:Invokers[$scriptName].FailedIds $null).Count | Should -Be 0 -Because $scriptName
+            $updateResult = [pscustomobject]@{
+                UpdateResults = @(
+                    [pscustomobject]@{ UpdateID = 'id-ok'; InstallHResult = 0; InstallResultCode = 2 }
+                )
+            }
+            @(& $script:Invokers[$scriptName].FailedIds $updateResult).Count | Should -Be 0 -Because $scriptName
+        }
+    }
+}
+
+Describe 'Update cache clearing' {
+    BeforeAll {
+        $script:Root = Join-Path $PSScriptRoot '..'
+        $script:CacheInvokers = @{}
+        foreach ($scriptName in @('WindowsUpdateFull.ps1', 'Update-HyperVHost.ps1')) {
+            $path = Join-Path $script:Root $scriptName
+            $tokens = $null
+            $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+            if (@($errors).Count -gt 0) {
+                throw "Parser errors in ${scriptName}: $errors"
+            }
+            $definition = $ast.FindAll({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Clear-WindowsUpdateCache'
+            }, $true) | Select-Object -First 1
+            if ($null -eq $definition) {
+                throw "Missing function Clear-WindowsUpdateCache in $scriptName"
+            }
+
+            $prefix = @'
+param([bool]$ServiceRunning = $true, [bool]$CacheExists = $true, [switch]$FailRemove)
+$script:CallLog = [System.Collections.Generic.List[string]]::new()
+$env:windir = 'C:\Windows'
+function Write-Log {
+    param([string]$Message, [string]$Level = 'INFO')
+    $script:CallLog.Add("Log=$Level")
+}
+function Get-Service {
+    [CmdletBinding()]
+    param([string]$Name)
+    $script:CallLog.Add("GetService=$Name")
+    $status = if ($ServiceRunning) { 'Running' } else { 'Stopped' }
+    return [pscustomobject]@{ Name = $Name; Status = $status }
+}
+function Stop-Service {
+    [CmdletBinding()]
+    param([string]$Name, [switch]$Force)
+    $script:CallLog.Add("Stop=$Name")
+}
+function Start-Service {
+    [CmdletBinding()]
+    param([string]$Name)
+    $script:CallLog.Add("Start=$Name")
+}
+function Test-Path {
+    param([string]$LiteralPath)
+    return $CacheExists
+}
+function Get-ChildItem {
+    [CmdletBinding()]
+    param([string]$LiteralPath, [switch]$Force)
+    $script:CallLog.Add('ListCache')
+    return @([pscustomobject]@{ FullName = 'C:\Windows\SoftwareDistribution\Download\mock' })
+}
+function Remove-Item {
+    [CmdletBinding()]
+    param(
+        [Parameter(ValueFromPipeline = $true)][object]$InputObject,
+        [switch]$Recurse,
+        [switch]$Force
+    )
+    $script:CallLog.Add('ClearCache')
+    if ($FailRemove) { throw 'Mock remove failure' }
+}
+'@
+            $suffix = @'
+Clear-WindowsUpdateCache
+return [pscustomobject]@{
+    Calls = @($script:CallLog)
+}
+'@
+            $script:CacheInvokers[$scriptName] = [scriptblock]::Create(
+                $prefix + [Environment]::NewLine +
+                $definition.Extent.Text + [Environment]::NewLine +
+                $suffix
+            )
+        }
+    }
+
+    It 'stops the update services, clears the download cache and restarts the services' {
+        foreach ($scriptName in $script:CacheInvokers.Keys) {
+            $result = & $script:CacheInvokers[$scriptName]
+            $result.Calls | Should -Contain 'Stop=wuauserv' -Because $scriptName
+            $result.Calls | Should -Contain 'Stop=bits' -Because $scriptName
+            $result.Calls | Should -Contain 'ClearCache' -Because $scriptName
+            $result.Calls | Should -Contain 'Start=wuauserv' -Because $scriptName
+            $result.Calls | Should -Contain 'Start=bits' -Because $scriptName
+            $result.Calls.IndexOf('Stop=wuauserv') | Should -BeLessThan $result.Calls.IndexOf('ClearCache') -Because $scriptName
+            $result.Calls.IndexOf('ClearCache') | Should -BeLessThan $result.Calls.IndexOf('Start=wuauserv') -Because $scriptName
+        }
+    }
+
+    It 'does not stop or restart services that were already stopped' {
+        foreach ($scriptName in $script:CacheInvokers.Keys) {
+            $result = & $script:CacheInvokers[$scriptName] -ServiceRunning $false
+            ($result.Calls -contains 'Stop=wuauserv') | Should -BeFalse -Because $scriptName
+            ($result.Calls -contains 'Start=wuauserv') | Should -BeFalse -Because $scriptName
+            $result.Calls | Should -Contain 'ClearCache' -Because $scriptName
+        }
+    }
+
+    It 'restarts stopped services even when clearing the cache fails' {
+        foreach ($scriptName in $script:CacheInvokers.Keys) {
+            $result = & $script:CacheInvokers[$scriptName] -FailRemove
+            $result.Calls | Should -Contain 'Stop=wuauserv' -Because $scriptName
+            $result.Calls | Should -Contain 'Start=wuauserv' -Because $scriptName
+            $result.Calls | Should -Contain 'Start=bits' -Because $scriptName
         }
     }
 }
