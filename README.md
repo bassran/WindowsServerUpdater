@@ -12,7 +12,7 @@ PowerShell-Werkzeugsammlung zur zuverlässigen und nachvollziehbaren Verwaltung 
 
 Dieses Repository enthält zwei unabhängige Update-Skripte und unterstützende Werkzeuge:
 
-| Skript | Zweck |
+| &numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&nbsp;&nbsp;Skript&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&nbsp;&nbsp; | Zweck |
 |--------|-------|
 | **`Update-HyperVHost.ps1`** | Aktualisiert einen **Hyper-V-Host**: Fährt laufende VMs kontrolliert herunter, installiert freigegebene Microsoft-Updates über die WUA-COM-API, führt bei Bedarf mehrere Neustarts durch und startet die VMs anschließend wieder. Der Zustand wird über Neustarts hinweg per Zustandsdatei und Boot-Scheduled-Task persistiert. |
 | **`Update-Windows.ps1`** | **Allgemeines** Update für physische Maschinen und normale VMs (freigegebene Microsoft-Updates via WUA-COM-API → bedarfsabhängige Neustarts/Resume → Cleanup) mit E-Mail-Bericht. Kein externes PowerShell-Modul erforderlich. Die VM-Behandlung auf dem Hyper-V-Host bleibt dem Hyper-V-Skript vorbehalten. |
@@ -264,7 +264,7 @@ PowerShell toolset to manage Windows Server updates, reliable and trackable.
 
 This repository contains two independent update scripts and supporting tools:
 
-| Script | Purpose |
+| &numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;Script&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp; | Purpose |
 |--------|---------|
 | **`Update-HyperVHost.ps1`** | Updates a **Hyper-V host**: shuts down running VMs gracefully, installs allowlisted Microsoft updates via the WUA COM API, performs multiple reboots as needed, and restarts the VMs afterwards. State is persisted across reboots via a state file and a boot scheduled task. |
 | **`Update-Windows.ps1`** | **General-purpose** update for physical machines and normal VMs (allowlisted Microsoft updates via WUA COM API → needs-based reboots/resume → cleanup) with email reporting. No external PowerShell module required. VM handling on the Hyper-V host remains with the Hyper-V script. |
