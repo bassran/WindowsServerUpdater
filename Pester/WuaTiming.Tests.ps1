@@ -1,7 +1,7 @@
 Describe 'WUA job timing diagnostics' {
     BeforeAll {
         $script:Invokers = @{}
-        foreach ($scriptName in @('WindowsUpdateFull.ps1', 'Update-HyperVHost.ps1')) {
+        foreach ($scriptName in @('Update-Windows.ps1', 'Update-HyperVHost.ps1')) {
             $path = Join-Path (Join-Path $PSScriptRoot '..') $scriptName
             $tokens = $null
             $errors = $null

@@ -1,11 +1,11 @@
 ﻿# ==============================================================================
-# Setup-MailPassword.ps1
+# Mail-SetPassword.ps1
 # Run once to store the SMTP password using AES encryption.
 # The generated files (mail_aes.key + mail_password.enc) must be located in
 # the same folder as the scripts that send email:
-#   - WindowsUpdateFull.ps1
+#   - Update-Windows.ps1
 #   - Update-HyperVHost.ps1
-#   - Test-MailVersand.ps1
+#   - Mail-TestSettings.ps1
 # Requires administrator privileges (for setting file permissions).
 # ==============================================================================
 

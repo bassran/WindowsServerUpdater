@@ -12,13 +12,12 @@ PowerShell-Werkzeugsammlung zur zuverlässigen und nachvollziehbaren Verwaltung 
 
 Dieses Repository enthält zwei unabhängige Update-Skripte und unterstützende Werkzeuge:
 
-| Skript | Zweck |
+| &numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&nbsp;&nbsp;Skript&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&nbsp;&nbsp; | Zweck |
 |--------|-------|
 | **`Update-HyperVHost.ps1`** | Aktualisiert einen **Hyper-V-Host**: Fährt laufende VMs kontrolliert herunter, installiert freigegebene Microsoft-Updates über die WUA-COM-API, führt bei Bedarf mehrere Neustarts durch und startet die VMs anschließend wieder. Der Zustand wird über Neustarts hinweg per Zustandsdatei und Boot-Scheduled-Task persistiert. |
-| **`WindowsUpdateFull.ps1`** | **Allgemeines** Update für physische Maschinen und normale VMs (freigegebene Microsoft-Updates via WUA-COM-API → bedarfsabhängige Neustarts/Resume → Cleanup) mit E-Mail-Bericht. Kein externes PowerShell-Modul erforderlich. Die VM-Behandlung auf dem Hyper-V-Host bleibt dem Hyper-V-Skript vorbehalten. |
-| **`Setup-MailPassword.ps1`** | Einmalige Einrichtung: Verschlüsselt das SMTP-Passwort (AES-256) und beschränkt die Dateiberechtigungen auf SYSTEM/Administratoren. |
-| **`Test-MailVersand.ps1`** | SMTP-Diagnosewerkzeug: Testet DNS, TCP-Konnektivität und sendet eine Test-E-Mail. |
-| **`WindowsUpdateFull_Starter.cmd`** | Starter für `WindowsUpdateFull.ps1` mit automatischer UAC-Erhöhung. |
+| **`Update-Windows.ps1`** | **Allgemeines** Update für physische Maschinen und normale VMs (freigegebene Microsoft-Updates via WUA-COM-API → bedarfsabhängige Neustarts/Resume → Cleanup) mit E-Mail-Bericht. Kein externes PowerShell-Modul erforderlich. Die VM-Behandlung auf dem Hyper-V-Host bleibt dem Hyper-V-Skript vorbehalten. |
+| **`Mail-SetPassword.ps1`** | Einmalige Einrichtung: Verschlüsselt das SMTP-Passwort (AES-256) und beschränkt die Dateiberechtigungen auf SYSTEM/Administratoren. |
+| **`Mail-TestSettings.ps1`** | SMTP-Diagnosewerkzeug: Testet DNS, TCP-Konnektivität und sendet eine Test-E-Mail. |
 
 > **Wichtig:** Failover-Cluster werden von beiden Skripten nicht unterstützt. Host-Neustarts und die Wiederherstellung von VMs müssen in Cluster-Umgebungen manuell geplant werden.
 
@@ -35,7 +34,7 @@ Dieses Repository enthält zwei unabhängige Update-Skripte und unterstützende 
 - **Umfassende Neustart-Erkennung**: Prüft CBS (`RebootPending`, `PackagesPending`), Windows Update (`RebootRequired`) und ausstehende Computernamen-Änderungen. `PendingFileRenameOperations` wird nur als Warnung protokolliert und löst allein keinen Neustart aus.
 - **Zustandspersistenz**: Eine JSON-Zustandsdatei (`%ProgramData%\HyperVHostUpdate\state.json`) verfolgt die Phasen `Init`, `ReadyToInstall`, `VmShutdown`, `Install`, `RebootPending` und `NetworkAdapterReset`. Der Resume-Task wird vor dem ersten VM-Shutdown angelegt. Abbrüche vor der Installation führen zur VM-Wiederherstellung; ein Abbruch während `Install` wird konservativ über den Resume-Pfad fortgesetzt.
 - **VM-Wiederherstellung**: Nach der Installation aller freigegebenen Updates werden die zuvor laufenden VMs neu gestartet. Bereits laufende VMs gelten als wiederhergestellt; nach `Start-VM` wird der Status `Running` geprüft. Einzelne Fehler brechen die übrigen Starts nicht ab. Ist für eine VM nicht nachweislich der Status `Running` erreicht, bleiben Resume-Task und State erhalten und der Lauf endet mit einem Fehler.
-- **Virtuelle NICs nach dem letzten Boot**: Ausschließlich gespeicherte VMs, die im Skriptverlauf tatsächlich gestoppt wurden, werden nach nachweislich erfolgreichem `Running`-Restore behandelt. Wie in der Hyper-V-GUI („Nicht verbunden“ → Übernehmen → vorherigen Switch auswählen) trennt `Disconnect-VMNetworkAdapter` jeden bisher verbundenen virtuellen NIC und `Connect-VMNetworkAdapter` stellt genau den gespeicherten Switch wieder her. Die Adapter werden nicht entfernt; dadurch bleiben MAC-Adresse, dynamischer/statischer MAC-Typ, VLAN und übrige Adapterkonfiguration erhalten. Bereits getrennte Adapter bleiben getrennt. Host-NICs und `WindowsUpdateFull.ps1` sind nicht betroffen. Die Aktion läuft nur im erfolgreichen FinalCleanup, nicht in Update-Fehler- oder Recovery-Pfaden. Adapteridentität und Switch-Zuordnung werden vor der ersten Änderung im State gesichert, nach jedem Verbinden geprüft und bei Fehler nach Möglichkeit zurückgerollt. Task/State bleiben bei einem Fehler erhalten; die Phase `NetworkAdapterReset` setzt ohne erneute Update-Installation fort.
+- **Virtuelle NICs nach dem letzten Boot**: Ausschließlich gespeicherte VMs, die im Skriptverlauf tatsächlich gestoppt wurden, werden nach nachweislich erfolgreichem `Running`-Restore behandelt. Wie in der Hyper-V-GUI („Nicht verbunden“ → Übernehmen → vorherigen Switch auswählen) trennt `Disconnect-VMNetworkAdapter` jeden bisher verbundenen virtuellen NIC und `Connect-VMNetworkAdapter` stellt genau den gespeicherten Switch wieder her. Die Adapter werden nicht entfernt; dadurch bleiben MAC-Adresse, dynamischer/statischer MAC-Typ, VLAN und übrige Adapterkonfiguration erhalten. Bereits getrennte Adapter bleiben getrennt. Host-NICs und `Update-Windows.ps1` sind nicht betroffen. Die Aktion läuft nur im erfolgreichen FinalCleanup, nicht in Update-Fehler- oder Recovery-Pfaden. Adapteridentität und Switch-Zuordnung werden vor der ersten Änderung im State gesichert, nach jedem Verbinden geprüft und bei Fehler nach Möglichkeit zurückgerollt. Task/State bleiben bei einem Fehler erhalten; die Phase `NetworkAdapterReset` setzt ohne erneute Update-Installation fort.
 - **E-Mail-Benachrichtigung** (optional): Status-E-Mail mit Log-Datei als Anhang bei Abschluss oder Fehler.
 - **Log-Rotation**: Log-Dateien, die älter als `-LogRetentionDays` (Standard 14) Tage sind, werden automatisch aufgeräumt.
 - **Einzelinstanz-Sicherstellung**: Ein globaler Mutex verhindert parallele Ausführungen.
@@ -89,7 +88,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-HyperVHost.ps1 
 - Windows Server 2016+ oder Windows 10/11 mit installierter Hyper-V-Rolle
 - PowerShell 5.1+
 - Administratorrechte
-- Für E-Mail: `mail_aes.key` und `mail_password.enc` im Skriptverzeichnis (erstellt über `Setup-MailPassword.ps1`)
+- Für E-Mail: `mail_aes.key` und `mail_password.enc` im Skriptverzeichnis (erstellt über `Mail-SetPassword.ps1`)
 
 ### Manueller Abbruch / Rollback
 
@@ -105,7 +104,7 @@ Bei einem Fehler in `NetworkAdapterReset` bleiben Task und State absichtlich erh
 
 ---
 
-## WindowsUpdateFull.ps1 (Allgemeines Update)
+## Update-Windows.ps1 (Allgemeines Update)
 
 ### Features
 
@@ -123,11 +122,11 @@ Zustandsbasierte Ausführung mit bedarfsabhängigen Neustarts:
 
 ### Verwendung
 
-1. Kopiere `Setup-MailPassword.ps1`, `WindowsUpdateFull.ps1` und `WindowsUpdateFull_Starter.cmd` in denselben Ordner auf dem Zielsystem (z. B. `C:\Scripts`)
-2. Führe `Setup-MailPassword.ps1` als Administrator aus, um die verschlüsselten Passwortdateien zu erstellen
-3. Sichere den Ordner einmalig als Administrator ab: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1 -RepairPermissions`
-4. Bearbeite den **SMTP-Konfigurationsabschnitt** in `WindowsUpdateFull.ps1` (Server, Port, Absender, Empfänger)
-5. Führe `WindowsUpdateFull_Starter.cmd` als Administrator aus (oder direkt: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1`)
+1. Kopiere `Mail-SetPassword.ps1` und `Update-Windows.ps1` in denselben Ordner auf dem Zielsystem (z. B. `C:\Scripts`)
+2. Führe `Mail-SetPassword.ps1` als Administrator aus, um die verschlüsselten Passwortdateien zu erstellen
+3. Sichere den Ordner einmalig als Administrator ab: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-Windows.ps1 -RepairPermissions`
+4. Bearbeite den **SMTP-Konfigurationsabschnitt** in `Update-Windows.ps1` (Server, Port, Absender, Empfänger)
+5. Führe `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-Windows.ps1` als Administrator aus
 6. Warte auf die Status-E-Mail
 
 Es ist keine Installation von PowerShell-Modulen (z. B. PSWindowsUpdate) oder des NuGet-Paketproviders erforderlich – das Skript verwendet ausschließlich die native WUA-COM-API.
@@ -137,7 +136,7 @@ Es ist keine Installation von PowerShell-Modulen (z. B. PSWindowsUpdate) oder de
 - Windows 10 Version 1809+ oder Windows Server 2019+
 - PowerShell 5.1+
 - Administratorrechte
-- Für E-Mail: `mail_aes.key` und `mail_password.enc` im Skriptverzeichnis (erstellt über `Setup-MailPassword.ps1`)
+- Für E-Mail: `mail_aes.key` und `mail_password.enc` im Skriptverzeichnis (erstellt über `Mail-SetPassword.ps1`)
 
 ### Parameter
 
@@ -157,9 +156,9 @@ Es ist keine Installation von PowerShell-Modulen (z. B. PSWindowsUpdate) oder de
 Ein abschließender Netzwerkadapter-Neustart ist optional und wird nur für explizit benannte Adapter ausgeführt. Beispiel in einer administrativen PowerShell:
 
 ```powershell
-.\WindowsUpdateFull.ps1 -WhatIf
-.\WindowsUpdateFull.ps1 -PreviewOnly
-.\WindowsUpdateFull.ps1 -RestartNetworkAdapter @('Ethernet', 'Management')
+.\Update-Windows.ps1 -WhatIf
+.\Update-Windows.ps1 -PreviewOnly
+.\Update-Windows.ps1 -RestartNetworkAdapter @('Ethernet', 'Management')
 ```
 
 Ohne `-RestartNetworkAdapter` wird kein Adapter neu gestartet. Die Auswahl wird an den Scheduled Task übergeben und bleibt dadurch über die Neustarts hinweg erhalten.
@@ -184,7 +183,7 @@ Beide Skripte verwenden dieselbe Allowlist-Logik und die native WUA-COM-API (`Mi
 - **Microsoft-Erkennung:** Ausgewertet werden Kategorien, die mit `Microsoft` oder `Windows` beginnen, sowie bekannte Produktfamilien wie Office, SQL Server, Exchange, SharePoint, Visual Studio, .NET, Azure, Dynamics, Skype for Business, OneDrive und Edge. Dadurch sind auch Defender-Definitionsupdates und das Malicious Software Removal Tool (MSRT) enthalten. WUA stellt kein verlässliches Publisher-Feld bereit; prüfe die `ALLOW`-/`SKIP`-Entscheidungen vor dem produktiven Einsatz mit `-PreviewOnly`, besonders bei WSUS oder abweichenden Kategorienamen.
 - **`-PreviewOnly`:** Suche und Protokollierung der `ALLOW`-/`SKIP`-Entscheidungen ohne Installation, Neustart, VM-, Task-, State-, Cleanup-, Adapter- oder E-Mail-Aktionen.
 - **Suchfilter:** Über `-UpdateFilterString` kann der WUA-Suchfilter angepasst werden (Standard: `IsInstalled=0 and IsHidden=0`).
-- **Timeout:** Die Update-Phasen laufen als Hintergrund-Jobs mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s), damit ein hängender WUA-Dienst das Skript nicht blockieren kann. Bei `WindowsUpdateFull` teilen Download und Installation dasselbe Zeitbudget. Zur Diagnose protokollieren beide Skripte mit einer monotonen Stoppuhr die Dauern von `Start-Job` und `Wait-Job` sowie Job-ID und Job-Status.
+- **Timeout:** Die Update-Phasen laufen als Hintergrund-Jobs mit konfigurierbarem Timeout (`-UpdateTimeoutSeconds`, Standard 7200s), damit ein hängender WUA-Dienst das Skript nicht blockieren kann. Bei `Update-Windows` teilen Download und Installation dasselbe Zeitbudget. Zur Diagnose protokollieren beide Skripte mit einer monotonen Stoppuhr die Dauern von `Start-Job` und `Wait-Job` sowie Job-ID und Job-Status.
 - **Ergebnisbewertung:** Suche, Download und Installation werden jeweils über das Gesamtergebnis und die Einzelergebnisse aller ausgewählten Updates bewertet (`GetUpdateResult(index)`). Als installiert zählen nur Updates mit `orcSucceeded` und ohne fehlerhaften HRESULT. Positive `WU_S_*`-HRESULTs werden nicht pauschal als Fehler behandelt; Warn- und Pending-Sonderfälle wie `WU_S_UPDATE_ERROR` werden konservativ bewertet.
 - **Konservative Fehlerbehandlung:** Bei fehlenden oder widersprüchlichen Ergebnissen gibt es keinen OK-Abschluss. Nach einem Timeout oder unklarem WUA-Status während der Installation blockiert der Zustand `UpdateTimeout` die automatische Fortsetzung; bei Hyper-V werden dann auch keine VMs automatisch gestartet. Ein Timeout vor dem ersten erfolgreichen Download setzt Task und State automatisch zurück und blockiert keinen nächsten unbeaufsichtigten Start. Download-Fehler brechen den Lauf weiterhin ab.
 - **Wiederholung fehlgeschlagener Updates:** Schlägt die Installation einzelner Updates eindeutig fehl (Exitcode 1, etwa `0x800F0983` oder `0x80070306`), bricht das Skript nicht mehr sofort ab. Die fehlgeschlagenen Update-IDs werden im State (`RetryUpdateIds`) gespeichert, der WUA-Downloadcache (`SoftwareDistribution\Download`; die Dienste `wuauserv` und `bits` werden dafür kurz gestoppt und danach wieder gestartet) wird geleert, und nach einem Host-Neustart folgt genau ein Wiederholungsversuch nur dieser IDs – bei Hyper-V bei gestoppten VMs. Schlägt auch dieser letzte Versuch fehl, gilt das Skript als fehlgeschlagen (Hyper-V: VMs werden wiederhergestellt). Eine automatische Tiefenreparatur (DISM/SFC/WU-Reset) erfolgt nicht; sie bleibt manueller Eskalationsschritt.
@@ -219,9 +218,9 @@ Sie decken die Ergebnisbewertung, Search-/Download-/Install-Gates, Teilerfolge, 
 
 ## E-Mail-Einrichtung (von beiden Skripten gemeinsam genutzt)
 
-Sowohl `WindowsUpdateFull.ps1` als auch `Update-HyperVHost.ps1` verwenden dieselben verschlüsselten Zugangsdaten:
+Sowohl `Update-Windows.ps1` als auch `Update-HyperVHost.ps1` verwenden dieselben verschlüsselten Zugangsdaten:
 
-1. Führe **`Setup-MailPassword.ps1`** als Administrator aus – dies erstellt:
+1. Führe **`Mail-SetPassword.ps1`** als Administrator aus – dies erstellt:
    - `mail_aes.key` (256-Bit-AES-Schlüssel)
    - `mail_password.enc` (verschlüsseltes SMTP-Passwort)
 2. Beide Dateien sind per ACL geschützt: Nur **SYSTEM** und **Administratoren** haben Zugriff
@@ -229,10 +228,10 @@ Sowohl `WindowsUpdateFull.ps1` als auch `Update-HyperVHost.ps1` verwenden diesel
 
 ### E-Mail-Konfiguration testen
 
-Führe **`Test-MailVersand.ps1`** aus, um die SMTP-Konnektivität zu diagnostizieren:
+Führe **`Mail-TestSettings.ps1`** aus, um die SMTP-Konnektivität zu diagnostizieren:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Test-MailVersand.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Mail-TestSettings.ps1
 ```
 
 Das Werkzeug prüft: Zugangsdaten → Passwort-Entschlüsselung → DNS-Auflösung → TCP-Konnektivität → Test-E-Mail-Versand. Bearbeite vorher den SMTP-Konfigurationsabschnitt oben im Skript.
@@ -243,19 +242,16 @@ Das Werkzeug prüft: Zugangsdaten → Passwort-Entschlüsselung → DNS-Auflösu
 
 ```
 WindowsServerUpdater/
-├── .gitignore                      # Lokales Tests-Verzeichnis ausgeschlossen
 ├── Update-HyperVHost.ps1           # Hyper-V-Host-Update (VM-bewusst, Multi-Reboot)
-├── WindowsUpdateFull.ps1           # Zustandsbasiertes Update für physische Maschinen und VMs (WUA-COM)
-├── WindowsUpdateFull_Starter.cmd   # UAC-Startprogramm für WindowsUpdateFull.ps1
-├── Setup-MailPassword.ps1          # SMTP-Zugangsdaten-Setup (AES-256-verschlüsselt)
-├── Test-MailVersand.ps1            # SMTP-Diagnosewerkzeug
+├── Update-Windows.ps1              # Zustandsbasiertes Update für physische Maschinen und VMs (WUA-COM)
+├── Mail-SetPassword.ps1            # SMTP-Zugangsdaten-Setup (AES-256-verschlüsselt)
+├── Mail-TestSettings.ps1           # SMTP-Diagnosewerkzeug
 ├── Pester/
 │   ├── WuaResult.Tests.ps1         # Tests für WUA-Ergebnisbewertung
 │   ├── WuaJob.Tests.ps1            # Tests für Search-/Download-/Install-Gates mit WUA-Mocks
 │   └── UpdateFlow.Tests.ps1        # Tests für Neustart-, Timeout- und Recovery-Pfade
 ├── LICENSE
-├── README.md                       # Zweisprachige Dokumentation
-└── README.de.md                    # Verweis auf den deutschen Abschnitt
+└── README.md                       # Zweisprachige Dokumentation
 ```
 
 ---
@@ -268,13 +264,12 @@ PowerShell toolset to manage Windows Server updates, reliable and trackable.
 
 This repository contains two independent update scripts and supporting tools:
 
-| Script | Purpose |
+| &numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;Script&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp;&numsp; | Purpose |
 |--------|---------|
 | **`Update-HyperVHost.ps1`** | Updates a **Hyper-V host**: shuts down running VMs gracefully, installs allowlisted Microsoft updates via the WUA COM API, performs multiple reboots as needed, and restarts the VMs afterwards. State is persisted across reboots via a state file and a boot scheduled task. |
-| **`WindowsUpdateFull.ps1`** | **General-purpose** update for physical machines and normal VMs (allowlisted Microsoft updates via WUA COM API → needs-based reboots/resume → cleanup) with email reporting. No external PowerShell module required. VM handling on the Hyper-V host remains with the Hyper-V script. |
-| **`Setup-MailPassword.ps1`** | One-time setup: encrypts the SMTP password (AES-256) and restricts file permissions to SYSTEM/Administrators. |
-| **`Test-MailVersand.ps1`** | SMTP diagnostic tool: tests DNS, TCP connectivity, and sends a test email. |
-| **`WindowsUpdateFull_Starter.cmd`** | Launcher for `WindowsUpdateFull.ps1` with automatic UAC elevation. |
+| **`Update-Windows.ps1`** | **General-purpose** update for physical machines and normal VMs (allowlisted Microsoft updates via WUA COM API → needs-based reboots/resume → cleanup) with email reporting. No external PowerShell module required. VM handling on the Hyper-V host remains with the Hyper-V script. |
+| **`Mail-SetPassword.ps1`** | One-time setup: encrypts the SMTP password (AES-256) and restricts file permissions to SYSTEM/Administrators. |
+| **`Mail-TestSettings.ps1`** | SMTP diagnostic tool: tests DNS, TCP connectivity, and sends a test email. |
 
 > **Important:** Failover clusters are not supported by either script. Host reboots and VM recovery must be planned manually in cluster environments.
 
@@ -291,7 +286,7 @@ This repository contains two independent update scripts and supporting tools:
 - **Comprehensive reboot detection**: Checks CBS (`RebootPending`, `PackagesPending`), Windows Update (`RebootRequired`), and pending computer name changes. `PendingFileRenameOperations` only logs a warning and does not trigger a reboot by itself.
 - **State persistence**: A JSON state file (`%ProgramData%\HyperVHostUpdate\state.json`) tracks the phases `Init`, `ReadyToInstall`, `VmShutdown`, `Install`, `RebootPending`, and `NetworkAdapterReset`. The resume task is created before the first VM shutdown. Interruptions before installation trigger VM recovery; an interruption during `Install` conservatively continues through the resume path.
 - **VM restore**: After all allowlisted updates are installed, previously running VMs are restarted. VMs that are already running count as restored, and `Running` is verified after `Start-VM`. Individual failures do not abort the remaining restores. If any VM is not provably running, the resume task and state are preserved and the run exits with an error.
-- **Virtual NICs after the final boot**: Only saved VMs actually stopped by the script are processed, and only after their `Running` state has been proven. Equivalent to the Hyper-V GUI (“Not connected” → Apply → reselect the previous switch), `Disconnect-VMNetworkAdapter` disconnects every previously connected virtual NIC and `Connect-VMNetworkAdapter` restores its saved switch. Adapters are not removed, so MAC address, dynamic/static MAC type, VLAN, and the remaining adapter configuration stay intact. Already disconnected adapters remain disconnected. Host NICs and `WindowsUpdateFull.ps1` are unaffected. This runs only in the successful final cleanup, never in update-error or recovery paths. Adapter identity and switch mappings are saved in state before the first change and verified after every reconnect. Failures trigger rollback where possible and preserve task/state; the `NetworkAdapterReset` phase resumes without another update installation.
+- **Virtual NICs after the final boot**: Only saved VMs actually stopped by the script are processed, and only after their `Running` state has been proven. Equivalent to the Hyper-V GUI (“Not connected” → Apply → reselect the previous switch), `Disconnect-VMNetworkAdapter` disconnects every previously connected virtual NIC and `Connect-VMNetworkAdapter` restores its saved switch. Adapters are not removed, so MAC address, dynamic/static MAC type, VLAN, and the remaining adapter configuration stay intact. Already disconnected adapters remain disconnected. Host NICs and `Update-Windows.ps1` are unaffected. This runs only in the successful final cleanup, never in update-error or recovery paths. Adapter identity and switch mappings are saved in state before the first change and verified after every reconnect. Failures trigger rollback where possible and preserve task/state; the `NetworkAdapterReset` phase resumes without another update installation.
 - **Email notification** (optional): Status email with log file attached on completion or failure.
 - **Log rotation**: Log files older than `-LogRetentionDays` (default 14) are automatically cleaned up.
 - **Single-instance enforcement**: A global mutex prevents concurrent executions.
@@ -345,7 +340,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-HyperVHost.ps1 
 - Windows Server 2016+ or Windows 10/11 with Hyper-V role installed
 - PowerShell 5.1+
 - Administrator rights
-- For email: `mail_aes.key` and `mail_password.enc` in the script directory (created via `Setup-MailPassword.ps1`)
+- For email: `mail_aes.key` and `mail_password.enc` in the script directory (created via `Mail-SetPassword.ps1`)
 
 ### Manual abort / rollback
 
@@ -361,7 +356,7 @@ After a failure in `NetworkAdapterReset`, task and state are intentionally prese
 
 ---
 
-## WindowsUpdateFull.ps1 (General-Purpose Update)
+## Update-Windows.ps1 (General-Purpose Update)
 
 ### Features
 
@@ -379,11 +374,11 @@ State-based execution with needs-based reboots:
 
 ### Usage
 
-1. Copy `Setup-MailPassword.ps1`, `WindowsUpdateFull.ps1`, and `WindowsUpdateFull_Starter.cmd` into the same folder on the target server (e.g., `C:\Scripts`)
-2. Run `Setup-MailPassword.ps1` as administrator to create the encrypted password files
-3. Secure the folder once as administrator: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1 -RepairPermissions`
-4. Edit the **SMTP configuration** section in `WindowsUpdateFull.ps1` (server, port, sender, recipient)
-5. Run `WindowsUpdateFull_Starter.cmd` as administrator (or directly: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\WindowsUpdateFull.ps1`)
+1. Copy `Mail-SetPassword.ps1` and `Update-Windows.ps1` into the same folder on the target server (e.g., `C:\Scripts`)
+2. Run `Mail-SetPassword.ps1` as administrator to create the encrypted password files
+3. Secure the folder once as administrator: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-Windows.ps1 -RepairPermissions`
+4. Edit the **SMTP configuration** section in `Update-Windows.ps1` (server, port, sender, recipient)
+5. Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-Windows.ps1` as administrator
 6. Wait for the status email
 
 No installation of PowerShell modules (e.g., PSWindowsUpdate) or the NuGet package provider is required – the script uses only the native WUA COM API.
@@ -393,7 +388,7 @@ No installation of PowerShell modules (e.g., PSWindowsUpdate) or the NuGet packa
 - Windows 10 version 1809+ or Windows Server 2019+
 - PowerShell 5.1+
 - Administrator rights
-- For email: `mail_aes.key` and `mail_password.enc` in the script directory (created via `Setup-MailPassword.ps1`)
+- For email: `mail_aes.key` and `mail_password.enc` in the script directory (created via `Mail-SetPassword.ps1`)
 
 ### Parameters
 
@@ -413,9 +408,9 @@ No installation of PowerShell modules (e.g., PSWindowsUpdate) or the NuGet packa
 A final network adapter restart is optional and runs only for explicitly named adapters. Example in an administrative PowerShell:
 
 ```powershell
-.\WindowsUpdateFull.ps1 -WhatIf
-.\WindowsUpdateFull.ps1 -PreviewOnly
-.\WindowsUpdateFull.ps1 -RestartNetworkAdapter @('Ethernet', 'Management')
+.\Update-Windows.ps1 -WhatIf
+.\Update-Windows.ps1 -PreviewOnly
+.\Update-Windows.ps1 -RestartNetworkAdapter @('Ethernet', 'Management')
 ```
 
 Without `-RestartNetworkAdapter`, no adapter is restarted. The selection is passed to the scheduled task and preserved across reboots.
@@ -440,7 +435,7 @@ Both scripts use the same allowlist logic and the native WUA COM API (`Microsoft
 - **Microsoft detection:** Categories beginning with `Microsoft` or `Windows` are evaluated, along with known product families such as Office, SQL Server, Exchange, SharePoint, Visual Studio, .NET, Azure, Dynamics, Skype for Business, OneDrive, and Edge. This includes Defender definition updates and the Malicious Software Removal Tool (MSRT). WUA does not provide a reliable publisher field; review the `ALLOW`/`SKIP` decisions with `-PreviewOnly` before production use, especially with WSUS or unusual category names.
 - **`-PreviewOnly`:** Searches and logs `ALLOW`/`SKIP` decisions without installation, reboot, VM, task, state, cleanup, adapter, or email actions.
 - **Search filter:** The WUA search filter can be customized via `-UpdateFilterString` (default: `IsInstalled=0 and IsHidden=0`).
-- **Timeout:** Update phases run as background jobs with a configurable timeout (`-UpdateTimeoutSeconds`, default 7200s) so that a hanging WUA service cannot block the script. In `WindowsUpdateFull`, download and installation share the same time budget. For diagnostics, both scripts use a monotonic stopwatch to log `Start-Job` and `Wait-Job` durations together with the job ID and job state.
+- **Timeout:** Update phases run as background jobs with a configurable timeout (`-UpdateTimeoutSeconds`, default 7200s) so that a hanging WUA service cannot block the script. In `Update-Windows`, download and installation share the same time budget. For diagnostics, both scripts use a monotonic stopwatch to log `Start-Job` and `Wait-Job` durations together with the job ID and job state.
 - **Result evaluation:** Search, download, and installation are evaluated using both the overall result and the individual result of every selected update (`GetUpdateResult(index)`). Only updates with `orcSucceeded` and no failing HRESULT count as installed. Positive `WU_S_*` HRESULTs are not blanket-treated as errors; warning and pending special cases such as `WU_S_UPDATE_ERROR` are evaluated conservatively.
 - **Conservative failure handling:** Missing or contradictory results never produce an OK completion. After a timeout or unclear WUA state during installation, the `UpdateTimeout` state blocks automatic continuation; on Hyper-V, VMs are not started automatically either. A timeout before the first successful download automatically resets the task and state and does not block the next unattended start. Download failures still abort the run.
 - **Retry of failed updates:** If the installation of individual updates clearly fails (exit code 1, e.g. `0x800F0983` or `0x80070306`), the script no longer aborts immediately. The failed update IDs are persisted in the state (`RetryUpdateIds`), the WUA download cache (`SoftwareDistribution\Download`; the `wuauserv` and `bits` services are stopped briefly and restarted afterwards) is cleared, and exactly one retry of only those IDs follows after a host reboot – on Hyper-V with the VMs kept stopped. If this last attempt fails as well, the script is treated as failed (Hyper-V: VMs are restored). No automatic deep repair (DISM/SFC/WU reset) is performed; that remains a manual escalation step.
@@ -475,9 +470,9 @@ They cover result evaluation, search/download/install gates, partial success, mi
 
 ## Email Setup (shared by both scripts)
 
-Both `WindowsUpdateFull.ps1` and `Update-HyperVHost.ps1` use the same encrypted credential files:
+Both `Update-Windows.ps1` and `Update-HyperVHost.ps1` use the same encrypted credential files:
 
-1. Run **`Setup-MailPassword.ps1`** as administrator – this creates:
+1. Run **`Mail-SetPassword.ps1`** as administrator – this creates:
    - `mail_aes.key` (256-bit AES key)
    - `mail_password.enc` (encrypted SMTP password)
 2. Both files are ACL-protected: only **SYSTEM** and **Administrators** have access
@@ -485,10 +480,10 @@ Both `WindowsUpdateFull.ps1` and `Update-HyperVHost.ps1` use the same encrypted 
 
 ### Test email configuration
 
-Run **`Test-MailVersand.ps1`** to diagnose SMTP connectivity:
+Run **`Mail-TestSettings.ps1`** to diagnose SMTP connectivity:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Test-MailVersand.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Mail-TestSettings.ps1
 ```
 
 The tool checks: credential files → password decryption → DNS resolution → TCP connectivity → test email delivery. Edit the SMTP configuration section at the top of the script first.
@@ -499,17 +494,14 @@ The tool checks: credential files → password decryption → DNS resolution →
 
 ```
 WindowsServerUpdater/
-├── .gitignore                      # Local Tests directory excluded
 ├── Update-HyperVHost.ps1           # Hyper-V host update (VM-aware, multi-reboot)
-├── WindowsUpdateFull.ps1           # State-based update for physical machines and VMs (WUA COM)
-├── WindowsUpdateFull_Starter.cmd   # UAC-elevating launcher for WindowsUpdateFull.ps1
-├── Setup-MailPassword.ps1          # SMTP credential setup (AES-256 encrypted)
-├── Test-MailVersand.ps1            # SMTP diagnostic tool
+├── Update-Windows.ps1              # State-based update for physical machines and VMs (WUA COM)
+├── Mail-SetPassword.ps1            # SMTP credential setup (AES-256 encrypted)
+├── Mail-TestSettings.ps1           # SMTP diagnostic tool
 ├── Pester/
 │   ├── WuaResult.Tests.ps1         # WUA result evaluation tests
 │   ├── WuaJob.Tests.ps1            # Search/download/install gate tests with WUA mocks
 │   └── UpdateFlow.Tests.ps1        # Reboot, timeout, and recovery path tests
 ├── LICENSE
-├── README.md                       # Bilingual documentation
-└── README.de.md                    # Link to the German section
+└── README.md                       # Bilingual documentation
 ```

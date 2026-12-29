@@ -11,8 +11,10 @@ Diese Datei ist die dauerhafte Projektgrundlage für künftige Code-Sessions. Ha
 
 ## Projektüberblick
 
-- `WindowsUpdateFull.ps1`: zustandsbasierte Updates für physische Maschinen und normale VMs über die native WUA-COM-API, inklusive Download, Installation, bedarfsabhängiger Neustarts, Resume-Task und Cleanup.
+- `Update-Windows.ps1`: zustandsbasierte Updates für physische Maschinen und normale VMs über die native WUA-COM-API, inklusive Download, Installation, bedarfsabhängiger Neustarts, Resume-Task und Cleanup.
 - `Update-HyperVHost.ps1`: kontrollierte Updates eines Hyper-V-Hosts mit Download vor dem VM-Shutdown, Installation der heruntergeladenen Update-IDs, VM-Wiederherstellung und Multi-Reboot-Behandlung.
+- `Mail-SetPassword.ps1`: erstellt den AES-Schlüssel und das verschlüsselte SMTP-Passwort im Skriptverzeichnis und beschränkt deren Dateiberechtigungen auf SYSTEM/Administratoren.
+- `Mail-TestSettings.ps1`: prüft SMTP-Zugangsdaten, DNS, TCP-Konnektivität und den E-Mail-Versand mit detaillierter Diagnose.
 - Runtime-Ziel ist Windows PowerShell 5.1+; zur Laufzeit sind keine externen PowerShell-Module erforderlich.
 - Failover-Cluster werden nicht unterstützt.
 - E-Mail ist in produktiven Läufen immer konfiguriert. Fehlende AES-Dateien in manuellen Tests und der daraus resultierende Mailfehler am Ende sind akzeptiert. Das Mailverhalten deshalb nicht allein für diese Tests ändern; das frühere Thema „optionales `-SendEmail`" ist erledigt.
@@ -32,7 +34,7 @@ Diese Datei ist die dauerhafte Projektgrundlage für künftige Code-Sessions. Ha
 ## Update- und Wiederherstellungssicherheit
 
 - Installations-Timeouts und unklare WUA-Zustände konservativ behandeln. Installationen nicht blind wiederholen und bei unklarem Zustand keinen automatischen Host-Neustart oder VM-Restore auslösen.
-- `WindowsUpdateFull.ps1` trennt Download und Installation mit einem gemeinsamen Zeitbudget. Für die Installation werden die heruntergeladenen Update-IDs und `SkipDownload` verwendet; keinen zweiten Download einführen, der Timeout-Ursachen verfälschen könnte.
+- `Update-Windows.ps1` trennt Download und Installation mit einem gemeinsamen Zeitbudget. Für die Installation werden die heruntergeladenen Update-IDs und `SkipDownload` verwendet; keinen zweiten Download einführen, der Timeout-Ursachen verfälschen könnte.
 - Ein Timeout vor dem ersten erfolgreichen Download setzt Task und State automatisch zurück, damit der nächste unbeaufsichtigte Lauf ohne manuelle Cleanup-Arbeit starten kann.
 - Nach Beginn der Installation blockiert ein unklarer Timeout-Zustand die automatische Fortsetzung bis zur manuellen Prüfung.
 - `PendingFileRenameOperations` ist nur eine Warnung und löst allein keinen Neustart aus.
@@ -48,18 +50,17 @@ Diese Datei ist die dauerhafte Projektgrundlage für künftige Code-Sessions. Ha
 - `Start-Job`- und `Wait-Job`-Dauern in beiden Skripten mit `Stopwatch` sowie Job-ID und Job-Status protokollieren. Anhand dieser Messungen entscheiden, ob ein Update-Timeout zu knapp ist oder nicht durchgesetzt wird; nicht allein durch Erhöhen des Werts „beheben“.
 - Die beiden Skripte enthalten bewusst parallel gepflegte Funktionen. Policy- und Job-Änderungen in beiden Skripten synchron halten und mit den vorhandenen Tests vergleichen.
 - Eine Deduplizierung nach `.psm1` wurde ausdrücklich zurückgestellt. Damit nicht ohne neue ausdrückliche Beauftragung beginnen.
-- Vorhandene Dateikodierung und BOMs nicht unbeabsichtigt ändern. Derzeit haben `Update-HyperVHost.ps1` und `Pester/UpdatePolicy.Tests.ps1` UTF-8 mit BOM; `WindowsUpdateFull.ps1` ist ASCII ohne BOM.
+- Vorhandene Dateikodierung und BOMs nicht unbeabsichtigt ändern. Derzeit haben `Update-HyperVHost.ps1`, `Pester/UpdatePolicy.Tests.ps1` und `Mail-SetPassword.ps1` UTF-8 mit BOM; `Update-Windows.ps1` und `Mail-TestSettings.ps1` sind ASCII ohne BOM.
 
 ## Optionaler NIC-Neustart
 
 - `-RestartNetworkAdapter` ist eine optionale Liste exakter Adapternamen, standardmäßig `@()`. Ohne Angabe erfolgt kein NIC-Neustart; die INFO-Meldung dazu ist erwartet und kein Fehler.
 - Bei konfigurierten Adaptern erfolgt der Neustart einmalig im finalen Cleanup nach der letzten erforderlichen Neustart-Runde: 60 Sekunden warten, Adapter neu starten, 5 Sekunden warten. Die Auswahl bleibt über State und Resume-Task erhalten.
-- `WindowsUpdateFull_Starter.cmd` reicht derzeit keine Parameter weiter. Für diese Option das Skript direkt in einer administrativen PowerShell aufrufen.
 - Ein NIC-Neustart kann eine Remote-Verbindung unterbrechen; ihn nicht stillschweigend standardmäßig aktivieren.
 
 ## Hyper-V NIC-Reconnect nach dem letzten Boot
 
-- Die zuletzt ausdrücklich bestätigte Scope-Entscheidung betrifft nur `Update-HyperVHost.ps1`. `WindowsUpdateFull.ps1` und Host-NICs bleiben unverändert. Die frühere Idee eines standardmäßigen NIC-Neustarts in beiden Skripten wurde vom Projektinhaber wieder zurückgenommen.
+- Die zuletzt ausdrücklich bestätigte Scope-Entscheidung betrifft nur `Update-HyperVHost.ps1`. `Update-Windows.ps1` und Host-NICs bleiben unverändert. Die frühere Idee eines standardmäßigen NIC-Neustarts in beiden Skripten wurde vom Projektinhaber wieder zurückgenommen.
 - Verarbeitet werden ausschließlich gespeicherte VMs, die im Skriptverlauf tatsächlich gestoppt wurden, und nur nach nachweislich erfolgreichem `Running`-Restore im erfolgreichen FinalCleanup. Update-Fehler-, Recovery- und Timeout-Pfade führen keine NIC-Aktion aus.
 - Der Projektinhaber hat den Ablauf in der Hyper-V-GUI beschrieben: „Nicht verbunden“ → Übernehmen → zuvor ausgewählten Switch wieder auswählen. Daher `Disconnect-VMNetworkAdapter`/`Connect-VMNetworkAdapter` verwenden, nicht `Remove-VMNetworkAdapter`/`Add-VMNetworkAdapter` und nicht nur den NIC im Gast-OS neu starten.
 - Alle zuvor verbundenen virtuellen NICs dieser VMs werden getrennt und mit ihrem gespeicherten Switch wieder verbunden. Bereits getrennte Adapter bleiben getrennt. Da dieselben Adapterobjekte erhalten bleiben, dürfen MAC-Adresse, dynamischer/statischer MAC-Typ, VLAN und übrige Konfiguration nicht durch ein Löschen/Neuanlegen verändert werden.
@@ -85,7 +86,7 @@ Diese Datei ist die dauerhafte Projektgrundlage für künftige Code-Sessions. Ha
 - Die neue Update-Fehlerbehandlung (Downloadcache-Leerung mit Dienst-Stopp/-Start, Host-Neustart, genau ein Wiederholungsversuch der fehlgeschlagenen IDs) ist nur gemockt getestet. Auf einem Windows-Testsystem real prüfen: Fehlerfall wie 0x800F0983/0x80070306, Cache-Leerung, Retry nach Neustart, Fehlschlag des letzten Versuchs (Hyper-V: VM-Restore, VMs bleiben bis dahin gestoppt).
 
 - Reale Hyper-V-Installation, VM-Shutdown/Wiederherstellung und Multi-Reboot-Abläufe. Ein protokollierter Lauf mit vier erfolgreich installierten Updates und anschließendem VMMS-/Recovery-Fehler muss mit Fail-closed-Restore und der neuen Bereitschaftsprüfung wiederholt werden.
-- Der neue Hyper-V-NIC-Reconnect ist nur gemockt getestet. Auf einem Windows-Testhost mit Snapshot/Backup und kleiner VM-Auswahl prüfen: nur tatsächlich gestoppte VMs sind betroffen, Switch/MAC/MAC-Typ/VLAN bleiben identisch, bereits getrennte NICs bleiben getrennt, nach dem letzten Boot wird die Netzwerkkategorie wieder „Domäne“ statt „Privat“ erkannt, und ein erzwungener Connect-Fehler beweist Rollback sowie die Fortsetzung aus `NetworkAdapterReset`. Host-NICs und `WindowsUpdateFull.ps1` dürfen nicht verändert werden.
+- Der neue Hyper-V-NIC-Reconnect ist nur gemockt getestet. Auf einem Windows-Testhost mit Snapshot/Backup und kleiner VM-Auswahl prüfen: nur tatsächlich gestoppte VMs sind betroffen, Switch/MAC/MAC-Typ/VLAN bleiben identisch, bereits getrennte NICs bleiben getrennt, nach dem letzten Boot wird die Netzwerkkategorie wieder „Domäne“ statt „Privat“ erkannt, und ein erzwungener Connect-Fehler beweist Rollback sowie die Fortsetzung aus `NetworkAdapterReset`. Host-NICs und `Update-Windows.ps1` dürfen nicht verändert werden.
 - Reale Download-/Installations-Timeouts, automatische Reset-Pfade und konservative Wiederherstellung nach unklarem WUA-Zustand. Ein realer Hyper-V-Installationslauf dauerte laut Log 7868 Sekunden trotz `UpdateTimeoutSeconds = 7200`; mit dem neuen Job-Dauerlogging sind Start-Job- und Wait-Job-Zeiten real zu messen, bevor über eine Timeout-Erhöhung entschieden wird.
 - Der optionale einmalige NIC-Neustart mit `-RestartNetworkAdapter`.
 - `[ValidateRange(0, 43200)]` erlaubt weiterhin `0` Sekunden und damit einen sofortigen Timeout. Zudem haben beide Resume-Tasks ein Ausführungslimit von 4 Stunden, während `-UpdateTimeoutSeconds` bis zu 43200 Sekunden/12 Stunden erlaubt. Diese Punkte vor einer Änderung mit dem Projektinhaber klären.

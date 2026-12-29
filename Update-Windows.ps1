@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 # ======================================================================================================
-#  WindowsUpdateFull.ps1
+#  Update-Windows.ps1
 # .SYNOPSIS: Performs a state-based Windows system update with resume handling.
 #            Installs only allowlisted Microsoft updates via the
 #            native WUA COM API (no external module required). Restarts when

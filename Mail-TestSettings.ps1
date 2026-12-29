@@ -1,11 +1,11 @@
 # ==============================================================================
-# Test-MailVersand.ps1
+# Mail-TestSettings.ps1
 # Isolated test of SMTP email delivery with detailed diagnostics
 # ==============================================================================
 
 $ErrorActionPreference = 'Stop'
 
-# --- Configuration (adjust to match WindowsUpdateFull.ps1) ---
+# --- Configuration (adjust to match Update-Windows.ps1) ---
 $smtpServer = "smtp.example.com"
 $smtpPort   = 587
 $smtpFrom   = "absender@example.com"
@@ -46,7 +46,7 @@ if (Test-Path $aesKeyFile) {
     }
 } else {
     Log ("  FEHLER: AES-Key nicht gefunden: " + $aesKeyFile) Red
-    Log "  Bitte Setup-MailPassword.ps1 ausfuehren!" Red
+    Log "  Bitte Mail-SetPassword.ps1 ausfuehren!" Red
     exit 1
 }
 
@@ -54,7 +54,7 @@ if (Test-Path $encPwdFile) {
     Log ("  OK  Passwort-Datei gefunden: " + $encPwdFile) Green
 } else {
     Log ("  FEHLER: Passwort-Datei nicht gefunden: " + $encPwdFile) Red
-    Log "  Bitte Setup-MailPassword.ps1 ausfuehren!" Red
+    Log "  Bitte Mail-SetPassword.ps1 ausfuehren!" Red
     exit 1
 }
 

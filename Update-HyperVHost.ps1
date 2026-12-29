@@ -28,9 +28,9 @@
     Email notification:
       With -SendEmail, a status email with the current log file attached is sent
       at the end of the entire run (success or error).
-      SMTP credentials are read like in WindowsUpdateFull.ps1 from the files
+      SMTP credentials are read like in Update-Windows.ps1 from the files
       mail_aes.key and mail_password.enc in the script folder
-      (created with Setup-MailPassword.ps1).
+      (created with Mail-SetPassword.ps1).
 
     Rollback / resume:
       - Abort at any time; the state file and boot task allow automatic
@@ -69,7 +69,7 @@
       - Mutex (Global\HyperVHostUpdate_Mutex) prevents parallel execution.
       - Invoke-VmShutdown distinguishes job errors from timeouts and stops the job before
         forced shutdown (race condition fixed).
-      - Email notification (-SendEmail) analogous to WindowsUpdateFull.ps1.
+      - Email notification (-SendEmail) analogous to Update-Windows.ps1.
 #>
 
 [CmdletBinding(SupportsShouldProcess)]
@@ -114,7 +114,7 @@ param(
     [ValidateRange(1, 365)]
     [int]$LogRetentionDays = 14,
 
-    # --- Email notification (analogous to WindowsUpdateFull.ps1) ---
+    # --- Email notification (analogous to Update-Windows.ps1) ---
     [switch]$SendEmail,
 
     [string]$SmtpServer = '',
@@ -204,7 +204,7 @@ function Remove-OldLogs {
 }
 
 # ---------------------------------------------------------------------------
-# Email notification (analogous to WindowsUpdateFull.ps1)
+# Email notification (analogous to Update-Windows.ps1)
 # ---------------------------------------------------------------------------
 
 function Send-LogByMail {
