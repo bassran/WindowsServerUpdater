@@ -3,7 +3,7 @@ Describe 'Pending reboot detection' {
         $script:Root = Join-Path $PSScriptRoot '..'
         $script:RebootInvokers = @{}
 
-        foreach ($scriptName in @('WindowsUpdateFull.ps1', 'Update-HyperVHost.ps1')) {
+        foreach ($scriptName in @('Update-Windows.ps1', 'Update-HyperVHost.ps1')) {
             $path = Join-Path $script:Root $scriptName
             $tokens = $null
             $errors = $null

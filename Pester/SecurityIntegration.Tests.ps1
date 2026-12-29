@@ -9,7 +9,7 @@ Describe 'Update path security integration' -Skip:(-not $script:IsWindowsAdmin) 
     BeforeAll {
         $script:Root = Join-Path $PSScriptRoot '..'
         $script:Invokers = @{}
-        foreach ($scriptName in @('WindowsUpdateFull.ps1', 'Update-HyperVHost.ps1')) {
+        foreach ($scriptName in @('Update-Windows.ps1', 'Update-HyperVHost.ps1')) {
             $path = Join-Path $script:Root $scriptName
             $tokens = $null
             $errors = $null

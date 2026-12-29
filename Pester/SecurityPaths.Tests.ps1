@@ -70,7 +70,7 @@ Describe 'Update path security' {
         $script:SecurityInvokers = @{}
         $script:InitializeInvokers = @{}
         $script:ScriptTexts = @{}
-        foreach ($scriptName in @('WindowsUpdateFull.ps1', 'Update-HyperVHost.ps1')) {
+        foreach ($scriptName in @('Update-Windows.ps1', 'Update-HyperVHost.ps1')) {
             $path = Join-Path $script:Root $scriptName
             $script:ScriptTexts[$scriptName] = Get-Content -LiteralPath $path -Raw
             $tokens = $null
@@ -414,7 +414,7 @@ return [pscustomobject]@{
     }
 
     It 'removes existing mail-key permissions and sets a trusted owner' {
-        $setupText = Get-Content -LiteralPath (Join-Path $script:Root 'Setup-MailPassword.ps1') -Raw
+        $setupText = Get-Content -LiteralPath (Join-Path $script:Root 'Mail-SetPassword.ps1') -Raw
         $setupText | Should -Match 'RemoveAccessRule'
         $setupText | Should -Match 'SetOwner'
     }

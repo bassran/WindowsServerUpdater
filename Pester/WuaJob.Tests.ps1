@@ -91,7 +91,7 @@ Describe 'WUA job orchestration' {
         $script:JobFunctionTexts = @{}
         $script:PolicyInitializationTexts = @{}
 
-        foreach ($scriptName in @('WindowsUpdateFull.ps1', 'Update-HyperVHost.ps1')) {
+        foreach ($scriptName in @('Update-Windows.ps1', 'Update-HyperVHost.ps1')) {
             $path = Join-Path $script:Root $scriptName
             $tokens = $null
             $errors = $null

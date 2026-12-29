@@ -2,7 +2,7 @@ Describe 'Update flow safety' {
     BeforeAll {
         $script:Root = Join-Path $PSScriptRoot '..'
         $script:Definitions = @{}
-        foreach ($scriptName in @('WindowsUpdateFull.ps1', 'Update-HyperVHost.ps1')) {
+        foreach ($scriptName in @('Update-Windows.ps1', 'Update-HyperVHost.ps1')) {
             $path = Join-Path $script:Root $scriptName
             $tokens = $null
             $errors = $null
@@ -81,9 +81,9 @@ return [pscustomobject]@{
 '@
         $script:FullUpdatesInvoker = [scriptblock]::Create(
             $fullPrefix + [Environment]::NewLine +
-            $script:Definitions['WindowsUpdateFull.ps1']['Get-WuaSingleResultClassification'].Extent.Text + [Environment]::NewLine +
-            $script:Definitions['WindowsUpdateFull.ps1']['Get-FailedUpdateIds'].Extent.Text + [Environment]::NewLine +
-            $script:Definitions['WindowsUpdateFull.ps1']['Invoke-Updates'].Extent.Text +
+            $script:Definitions['Update-Windows.ps1']['Get-WuaSingleResultClassification'].Extent.Text + [Environment]::NewLine +
+            $script:Definitions['Update-Windows.ps1']['Get-FailedUpdateIds'].Extent.Text + [Environment]::NewLine +
+            $script:Definitions['Update-Windows.ps1']['Invoke-Updates'].Extent.Text +
             [Environment]::NewLine + $fullSuffix
         )
 
@@ -124,7 +124,7 @@ return [pscustomobject]@{
 '@
         $script:FullFailureInvoker = [scriptblock]::Create(
             $failurePrefix + [Environment]::NewLine +
-            $script:Definitions['WindowsUpdateFull.ps1']['Invoke-Failure'].Extent.Text +
+            $script:Definitions['Update-Windows.ps1']['Invoke-Failure'].Extent.Text +
             [Environment]::NewLine + $failureSuffix
         )
 

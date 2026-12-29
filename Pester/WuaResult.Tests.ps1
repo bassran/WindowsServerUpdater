@@ -1,7 +1,7 @@
 Describe 'WUA result evaluation' {
     BeforeAll {
         $script:ScriptPaths = @{
-            'WindowsUpdateFull.ps1' = Join-Path $PSScriptRoot '../WindowsUpdateFull.ps1'
+            'Update-Windows.ps1' = Join-Path $PSScriptRoot '../Update-Windows.ps1'
             'Update-HyperVHost.ps1' = Join-Path $PSScriptRoot '../Update-HyperVHost.ps1'
         }
         $script:ParseErrors = @{}
@@ -316,7 +316,7 @@ Describe 'Update cache clearing' {
     BeforeAll {
         $script:Root = Join-Path $PSScriptRoot '..'
         $script:CacheInvokers = @{}
-        foreach ($scriptName in @('WindowsUpdateFull.ps1', 'Update-HyperVHost.ps1')) {
+        foreach ($scriptName in @('Update-Windows.ps1', 'Update-HyperVHost.ps1')) {
             $path = Join-Path $script:Root $scriptName
             $tokens = $null
             $errors = $null
